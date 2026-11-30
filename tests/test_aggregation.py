@@ -1501,6 +1501,11 @@ class TestBuiltInAggregatorClasses:
                 "method must be the aggregator name 'quantile', got 'median'",
                 id="method-of-another-aggregator",
             ),
+            pytest.param(
+                {"aggregator": Quantile(0.5)},
+                "method must be the aggregator name 'quantile', got 'numeric_mean'",
+                id="method-left-out",
+            ),
         ],
     )
     def test_spec_rejects_a_conflicting_built_in_instance(self, kwargs, message):
@@ -1555,6 +1560,21 @@ class TestBuiltInAggregatorClasses:
         assert result.method == "lower_median"
         assert result.score == median(MIXED_RESULTS).score
         assert result.spec.aggregator == LowerMedian()
+
+    def test_a_renamed_subclass_of_weighted_mean_keeps_its_weights(self):
+        class PriorityWeights(WeightedMean):
+            name = "priority_weights"
+
+        result = aggregate(MIXED_RESULTS, PriorityWeights(FIVE_WEIGHTS))
+
+        built_in = weighted_mean(MIXED_RESULTS, FIVE_WEIGHTS)
+        assert result.method == "priority_weights"
+        assert result.score == built_in.score
+        # The denominator is the weight sum of the completed samples, not 3.
+        assert result.denominator == built_in.denominator == 8.0
+        # The weights must cover every sample, as those of weighted_mean do.
+        with pytest.raises(ValueError, match="weights must align one-for-one"):
+            aggregate(MIXED_RESULTS, PriorityWeights((1.0, 2.0)))
 
 
 class TestPrfAggregators:

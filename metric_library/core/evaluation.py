@@ -630,9 +630,9 @@ def evaluate_metric(
     else:
         _score_again(metric_name, samples, outcomes, score, failures)
         sample_results = _continued_results(samples, outcomes)
-    _log_failures(metric_name, sample_results)
     # In both modes, the score comes from the completed samples, however few.
     aggregate = _aggregate_scored(metric_name, sample_results, aggregation)
+    _log_failures(metric_name, sample_results, aggregate)
     return MetricEvaluationResult(
         metric_name=metric_name,
         samples=sample_results,
@@ -870,12 +870,17 @@ def _failure_categories(results: tuple[SampleResult, ...]) -> str:
     )
 
 
-def _log_failures(metric_name: str, results: tuple[SampleResult, ...]) -> None:
+def _log_failures(
+    metric_name: str,
+    results: tuple[SampleResult, ...],
+    aggregate: AggregationResult,
+) -> None:
     """Log one line with the outcome of a metric that has failed samples.
 
     The line counts the completed samples, which alone give the score, the
     failed ones by error category and the skipped ones, and says whether the
-    metric has a score or failed because no sample completed.
+    metric has a score or failed, because no sample completed or because the
+    aggregation of the completed ones failed.
     """
     failed = sum(result.status is SampleStatus.FAILED for result in results)
     if not failed:
@@ -890,9 +895,9 @@ def _log_failures(metric_name: str, results: tuple[SampleResult, ...]) -> None:
         failed,
         _failure_categories(results),
         skipped,
-        "the score comes from the completed samples"
-        if completed
-        else "the metric failed",
+        "the metric failed"
+        if aggregate.status is EvaluationStatus.FAILED
+        else "the score comes from the completed samples",
     )
 
 

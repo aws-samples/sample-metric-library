@@ -9,6 +9,7 @@ Verifies that run_metrics works end-to-end, loads custom metrics only from
 
 import ast
 import base64
+import dataclasses
 import importlib.util
 import json
 import logging
@@ -31,6 +32,7 @@ import pytest
 
 import metric_library.metrics  # noqa: F401 - registers built-in metrics
 from metric_library.core.aggregation import (
+    Aggregator,
     Matches,
     SampleResult,
     SampleStatus,
@@ -4422,6 +4424,43 @@ class TestAggregatorInstanceDefaults:
             "aggregator_parameters": {"threshold": "nan"},
         }
         assert json.loads(result.stdout) == output
+
+    def test_a_list_inside_itself_is_recorded_by_its_repr(self):
+        from metric_library.run_metrics import _aggregator_parameters
+
+        @dataclasses.dataclass(frozen=True)
+        class Labeled(Aggregator):
+            labels: list
+            name = "labeled"
+
+            def reduce(self, completed):
+                return 0.0
+
+        labels = ["a"]
+        labels.append(labels)
+
+        parameters = _aggregator_parameters(Labeled(labels))
+
+        assert parameters == {
+            "aggregator_parameters": {"labels": ["a", "['a', [...]]"]}
+        }
+        json.dumps(parameters, allow_nan=False)
+
+    def test_a_field_that_the_repr_leaves_out_is_left_out(self):
+        from metric_library.run_metrics import _aggregator_parameters
+
+        @dataclasses.dataclass(frozen=True)
+        class WithToken(Aggregator):
+            threshold: float
+            token: str = dataclasses.field(repr=False)
+            name = "with_token"
+
+            def reduce(self, completed):
+                return 0.0
+
+        assert _aggregator_parameters(WithToken(0.5, "secret-value")) == {
+            "aggregator_parameters": {"threshold": 0.5}
+        }
 
     def test_an_aggregator_on_the_command_line_beats_the_default(
         self, sample_data, tmp_path

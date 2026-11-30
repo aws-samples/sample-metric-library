@@ -1607,6 +1607,12 @@ class NamedLike(Aggregator):
         return 0.0
 
 
+class PriorityWeights(WeightedMean):
+    """Fixture: ``WeightedMean`` under a name of its own, so a custom aggregator."""
+
+    name = "priority_weights"
+
+
 class QuantileByDefaultMetric(SequenceMetric):
     """Fixture: ``SequenceMetric`` whose default aggregator is ``Quantile(1.0)``."""
 
@@ -1803,6 +1809,13 @@ class TestAggregatorInstances:
                 "weights must align one-for-one with all samples",
                 id="weights-of-an-instance",
             ),
+            pytest.param(
+                SequenceMetric,
+                EvaluationConfiguration(aggregation_method=PriorityWeights((1.0, 2.0))),
+                ValueError,
+                "weights must align one-for-one with all samples",
+                id="weights-of-a-renamed-subclass",
+            ),
         ],
     )
     def test_a_wrong_aggregator_fails_before_any_compute_call(
@@ -1877,9 +1890,33 @@ class TestAggregatorInstances:
             f"{name}: the aggregation failed with exception:TypeError; "
             "its 3 sample results are kept"
         ) in caplog.text
+        # The line that counts the samples comes after the aggregation, so it
+        # says that the metric failed rather than that it has a score.
+        assert caplog.records[-1].getMessage() == (
+            f"{name}: 2 of 3 samples completed, 1 failed (exception:ValueError 1), "
+            "0 skipped; the metric failed"
+        )
+        assert "the score comes from the completed samples" not in caplog.text
 
+    @pytest.mark.parametrize(
+        "configuration",
+        [
+            pytest.param(
+                EvaluationConfiguration(
+                    aggregation_method="weighted_mean", weights=(10.0, 10.0)
+                ),
+                id="weighted_mean",
+            ),
+            pytest.param(
+                EvaluationConfiguration(
+                    aggregation_method=PriorityWeights((10.0, 10.0))
+                ),
+                id="renamed-subclass",
+            ),
+        ],
+    )
     def test_batch_compute_returns_the_result_of_a_failed_aggregation(
-        self, monkeypatch
+        self, monkeypatch, configuration
     ):
         name = _register(monkeypatch, SequenceMetric)
         client_factory, _ = _sequence_client([1e308, 1e308])
@@ -1888,9 +1925,7 @@ class TestAggregatorInstances:
             [name],
             _texts(["a", "b"]),
             [],
-            configuration=EvaluationConfiguration(
-                aggregation_method="weighted_mean", weights=(10.0, 10.0)
-            ),
+            configuration=configuration,
             client_factory=client_factory,
         )
 

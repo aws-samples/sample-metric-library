@@ -315,8 +315,9 @@ class AggregationSpec:
     """Configuration of one aggregation.
 
     A built-in aggregator is a ``method`` and its parameters, or an instance
-    of its class, such as ``aggregator=Quantile(0.9)``, which the spec holds
-    as that method and its parameters. A custom one is an ``aggregator`` with
+    of its class with ``method`` set to its name, such as
+    ``method="quantile", aggregator=Quantile(0.9)``, which the spec holds as
+    that method and its parameters. A custom one is an ``aggregator`` with
     ``method`` set to its name and no parameters. Aggregation scores both
     kinds with the ``reduce`` of their ``Aggregator``.
     """
@@ -449,17 +450,28 @@ class AggregationSpec:
         ):
             raise ValueError(f"{name} does not accept aggregation parameters")
 
+    def _sample_weights(self) -> tuple[float, ...] | None:
+        """The weights of ``weighted_mean``, or of a subclass of ``WeightedMean``.
+
+        A subclass with a name of its own is a custom aggregator, so its
+        weights are on the aggregator. None for any other aggregator.
+        """
+        if isinstance(self.aggregator, WeightedMean):
+            return self.aggregator.weights
+        return self.weights
+
     def validate_for(self, total_count: int) -> None:
         """Validate parameters that depend on the complete sample count."""
         if isinstance(total_count, bool) or not isinstance(total_count, int):
             raise TypeError("total_count must be an integer")
         if total_count <= 0:
             raise ValueError("at least one sample is required")
-        if self.method != "weighted_mean":
+        weights = self._sample_weights()
+        if weights is None:
             return
-        if len(self.weights) != total_count:
+        if len(weights) != total_count:
             raise ValueError("weights must align one-for-one with all samples")
-        if not math.isfinite(sum(self.weights)):
+        if not math.isfinite(sum(weights)):
             raise ValueError("weight sum must be finite")
 
 
@@ -572,7 +584,8 @@ class AggregationResult:
             )
 
     def _validate_denominator(self) -> None:
-        if self.method == "weighted_mean":
+        # A weighted mean, also under a custom name, reports its weight sum.
+        if self.spec._sample_weights() is not None:
             if isinstance(self.denominator, bool) or not isinstance(
                 self.denominator, Real
             ):

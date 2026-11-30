@@ -548,11 +548,13 @@ def _prompt_sha256(name: str) -> str | None:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _json_safe(value: object) -> object:
+def _json_safe(value: object, _outer: frozenset[int] = frozenset()) -> object:
     """``value`` as strict JSON: other values, NaN and infinities by their repr.
 
     The envelope is written with ``allow_nan=False``, so a parameter that JSON
-    cannot hold must not reach it.
+    cannot hold must not reach it. A list, tuple or dict that contains itself
+    is recorded by its repr where it appears again; ``_outer`` holds the IDs
+    of the containers around ``value``.
     """
     if value is None or isinstance(value, (bool, str)):
         return value
@@ -561,10 +563,13 @@ def _json_safe(value: object) -> object:
     if isinstance(value, Real):
         number = float(value)
         return number if math.isfinite(number) else repr(number)
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, dict)):
+        if id(value) in _outer:
+            return repr(value)
+        outer = _outer | {id(value)}
+        if isinstance(value, dict):
+            return {str(key): _json_safe(item, outer) for key, item in value.items()}
+        return [_json_safe(item, outer) for item in value]
     return repr(value)
 
 
@@ -576,13 +581,15 @@ def _aggregator_parameters(aggregator: Aggregator) -> dict:
     ``WeightedMean`` gives its ``weights``. A custom one that is a dataclass
     gives its fields under ``aggregator_parameters``, so that none can
     replace another entry; one without fields, or that is not a dataclass,
-    gives no entry.
+    gives no entry. As in the repr of the aggregator, a field declared with
+    ``field(repr=False)`` is left out.
     """
     if not is_dataclass(aggregator):
         return {}
     parameters = {
         parameter.name: _json_safe(getattr(aggregator, parameter.name))
         for parameter in fields(aggregator)
+        if parameter.repr
     }
     if type(aggregator) in (NumericMean, WeightedMean, Median, Quantile):
         return parameters

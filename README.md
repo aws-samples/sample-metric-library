@@ -1258,7 +1258,8 @@ Rules for aggregator authors:
   `compute` kept on the metric: a retried or skipped sample would count
   wrongly there. A frozen dataclass fits: its fields are the parameters, two
   instances with the same parameters compare equal, and `meta.metrics`
-  records the fields under `aggregator_parameters`.
+  records the fields under `aggregator_parameters`, except a field declared
+  with `field(repr=False)`.
 - The caller can still choose another aggregator: a name in
   `--aggregation-methods` or in `EvaluationConfiguration(aggregation_method=...)`
   overrides the metric's default, and in the library an instance does too,
@@ -1569,9 +1570,10 @@ result has this shape:
   (`quantile`, `weight_key`, `thresholds`, where `null` is the default 0.5,
   `class_key`, `value_key`; for a default that is an `Aggregator` instance,
   its own parameters instead: `quantile` for `Quantile(0.9)`, `weights` for
-  `WeightedMean`, and the fields of a custom dataclass aggregator under
-  `aggregator_parameters`, a value that strict JSON cannot hold, such as NaN,
-  as its repr) and, for an LLM metric, `prompt_sha256`: a
+  `WeightedMean`, and the fields of a custom dataclass aggregator, except a
+  `field(repr=False)`, under `aggregator_parameters`, a value that strict
+  JSON cannot hold, such as NaN, as its repr) and, for an LLM metric,
+  `prompt_sha256`: a
   SHA-256 of the fixed text of its judge requests, which changes when the
   judge role, the rubric, the response schema, the `modality_guidance`, the
   sentences that introduce a candidate or a ground truth in several parts,
