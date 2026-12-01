@@ -10,7 +10,7 @@ A comprehensive Python library for evaluating AI/ML model outputs with multiple 
 The metric library provides a unified interface for computing evaluation metrics with:
 
 - **40+ metrics** including classification, regression, match, and LLM-as-Judge metrics
-- **One evaluation engine**: every metric scores each sample, and an aggregator consolidates the per-sample scores into the final score; a custom metric can bring its own aggregator
+- **One evaluation engine**: every metric scores each sample, and an aggregator consolidates the per-sample scores into the final score; an optional custom aggregator can give a custom or a built-in metric a final score that no built-in aggregator gives
 - **Multi-modal support** for text, numeric, image, audio, and video data
 - **Automatic metric discovery** via registry system
 - **Flexible metric naming** with normalization support
@@ -88,9 +88,10 @@ PARTIAL result too, so check `result.status` before you read it.
 
 The repository root holds `README.md`, `LICENSE`, `SECURITY.md`,
 `pyproject.toml` (optional extra: `media` for image, audio, and video data
-types), a placeholder `custom_metrics.py` for user-defined metrics, which the
-runner loads with `--custom-metrics-path custom_metrics.py`, and `tests/`. The
-package itself:
+types), a placeholder `custom_metrics.py` for user-defined metrics and
+aggregators (its docstring shows how to write them), which the runner loads
+with `--custom-metrics-path custom_metrics.py`, and `tests/`. The package
+itself:
 
 ```
 metric_library/
@@ -1183,12 +1184,76 @@ An aggregator turns the completed samples of a metric into its final score.
 The built-in `numeric_mean`, `weighted_mean`, `median` and `quantile` are the
 classes `NumericMean()`, `WeightedMean(weights)`, `Median()` and
 `Quantile(quantile)`, all subclasses of `Aggregator`; `prf` reads the
-matches of the items and stays a name. A custom aggregator subclasses
-`Aggregator` in the custom metrics file, next to the metric that uses it,
-sets `name` and implements `reduce(completed) -> float`. A metric selects an
-aggregator by setting an instance as its `default_aggregation_method`.
+matches of the items and stays a name.
 
-The mean of per-sample ratios weighs every sample the same. This metric
+A custom aggregator is optional: every metric gets its final score from a
+built-in aggregator, and you write one only when none of them gives the
+final score you need. It subclasses `Aggregator`, sets `name` and implements
+`reduce(completed) -> float`. A metric selects an aggregator by setting an
+instance as its `default_aggregation_method`. For the runner, the aggregator
+and the metric that selects it go in the custom metrics file, which serves
+three cases:
+
+- A custom metric only, whose final score comes from a built-in aggregator
+  (see [Metric](#metric)).
+- A custom aggregator only, for a built-in metric. `--aggregation-methods`
+  takes only the built-in names, so the file also registers a subclass of
+  that metric whose only change is its `default_aggregation_method`, as
+  `TextFuzzyPassRate` below does.
+- Both: a custom metric with a custom aggregator as its default, as
+  `WordRecall` below.
+
+The docstring of the placeholder `custom_metrics.py` shows the three cases,
+with the rules for metric and aggregator authors.
+
+A pass rate over a built-in metric needs no new scoring code.
+`TextFuzzyMatch` scores how similar each prediction is to its reference, and
+this custom metrics file reports the share of the samples that are at least
+0.9 similar, in place of the mean:
+
+```python
+from dataclasses import dataclass
+
+from metric_library import Aggregator
+from metric_library.core.registry import MetricRegistry
+from metric_library.metrics.match import TextFuzzyMatch
+
+
+@dataclass(frozen=True)
+class PassRate(Aggregator):
+    """The share of the completed samples that score threshold or more."""
+
+    threshold: float
+    name = "pass_rate"
+
+    def reduce(self, completed):
+        passed = sum(sample.score >= self.threshold for sample in completed)
+        return passed / len(completed)
+
+
+@MetricRegistry.register
+class TextFuzzyPassRate(TextFuzzyMatch):
+    """TextFuzzyMatch, reported as the share of samples at least 0.9 similar."""
+
+    default_aggregation_method = PassRate(0.9)
+```
+
+`--metrics TextFuzzyPassRate` scores the samples as `TextFuzzyMatch` does and
+reduces them with `PassRate(0.9)`, and `--metrics TextFuzzyMatch` still gives
+the mean; `--aggregation-methods pass_rate` stops the run with
+`unknown aggregation method 'pass_rate'`. With the predictions `the cat sat`
+and `a dog` against the references `the cat sat on the mat` and `a dog`, the
+samples score `0.5` and `1.0`: `TextFuzzyPassRate` reports `0.5`, one sample
+of two, where `TextFuzzyMatch` reports `0.75`. The envelope records
+`"aggregation_method": "pass_rate"` and
+`"aggregator_parameters": {"threshold": 0.9}` in `meta.metrics`. A subclass
+of an LLM metric, such as `LLMCorrectness`, gives the share of the samples
+that the judge scores 0.9 or more in the same way. In the library,
+`EvaluationConfiguration(aggregation_method=PassRate(0.9))` applies the
+aggregator to any metric, with no subclass.
+
+In the third case, the metric and its aggregator are both custom. The mean
+of per-sample ratios weighs every sample the same. This metric
 scores the share of the reference words that a prediction contains, and its
 aggregator pools the counts, so a sample with more reference words counts
 more:
@@ -1266,7 +1331,7 @@ Rules for aggregator authors:
   for any metric: `EvaluationConfiguration(aggregation_method=PooledRecall())`.
   The CLI selects only the built-in names. To give another metric a custom
   aggregator on the CLI, subclass that metric in the custom metrics file and
-  set the instance as the subclass's default.
+  set the instance as the subclass's default, as `TextFuzzyPassRate` does.
 - A custom aggregator works with the `whole` matcher; `labels` and `list`
   need `prf`.
 - When `reduce` raises, or returns something other than a finite real, the
@@ -1393,7 +1458,7 @@ With `--aggregation-methods weighted_mean --weight-key weight` on the records
 | `--prompt-key` | no | Key holding the prompt (see below). |
 | `--prompt-path` | no | Separate prompt source (see below). |
 | `--data-root` | no | Folder that every file named inside the data files must lie in: media paths in record values, prompt manifest entries and the entries of a keyless `--ground-truth-path` array. A path outside it, also through a symbolic link, stops the run before any metric with `record <i>: '<path>' is outside --data-root <folder>`. The path options themselves are not checked. Omitted: no folder confines the paths, and the first path outside the folder of the data file that names it logs a warning for that folder. |
-| `--custom-metrics-path` | no | Python file of custom metrics, loaded as the module `custom_metrics`. It is the only way the runner loads custom metrics: a `custom_metrics.py` in the working directory or on `PYTHONPATH` is not imported. Its code runs with your privileges. A file that fails to load stops the run with `cannot load the custom metrics module '<path>': <message>`. The file can define any number of metrics. Given more than once, only the last file is loaded; for metrics in several files, pass the `__init__.py` of a package (see [Creating Custom Metrics](#creating-custom-metrics)). Omitted: only the built-in metrics are registered. |
+| `--custom-metrics-path` | no | Python file of custom metrics and the custom aggregators they use, loaded as the module `custom_metrics`. It is the only way the runner loads custom metrics: a `custom_metrics.py` in the working directory or on `PYTHONPATH` is not imported. Its code runs with your privileges. A file that fails to load stops the run with `cannot load the custom metrics module '<path>': <message>`. The file can define any number of metrics. Given more than once, only the last file is loaded; for metrics in several files, pass the `__init__.py` of a package (see [Creating Custom Metrics](#creating-custom-metrics)). Omitted: only the built-in metrics are registered. |
 | `--aggregation-methods` | no | Comma-separated aggregators aligned with `--metrics`: `numeric_mean`, `weighted_mean`, `median`, `quantile`, `prf`, or empty for that metric's default, which can be a custom aggregator (see [Custom Aggregators](#custom-aggregators)). One entry applies to every metric. A `prf` entry requires `labels` or `list` in `--matcher`. |
 | `--weight-key` | no | Key of the per-record weight in the execution output for every `weighted_mean` entry of `--aggregation-methods`: a finite positive number in each record, one per prediction. Required with a `weighted_mean` entry, rejected without one. |
 | `--quantile` | no | Quantile in [0, 1] for every `quantile` entry of `--aggregation-methods`. Required with a `quantile` entry, rejected without one. |
