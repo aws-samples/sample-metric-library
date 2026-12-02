@@ -83,19 +83,6 @@ inputs cause a `MetricError`. With the `prf` aggregator, `result.score` and
 `threshold`, `precision`, `recall`, `f1` and the per-class table; see
 [Precision, recall and F1](#precision-recall-and-f1). It holds them for a
 PARTIAL result too, so check `result.status` before you read it.
-final score, over every sample: it is `None` unless `result.status` is
-`EvaluationStatus.COMPLETED`. When only some samples completed, the status is
-`EvaluationStatus.PARTIAL` and `result.partial_score` holds the score of the
-completed samples (see Sample failures under
-[Evaluating a metric](#evaluating-a-metric)). `result.samples` holds one
-`SampleResult` for each input pair, in input order. `batch_compute` returns a
-dictionary. Each value is a `MetricEvaluationResult`, or a `MetricError` when
-`compute_metric` raised for that name. An unknown metric name or misaligned
-inputs cause a `MetricError`. With the `prf` aggregator, `result.score` and
-`result.partial_score` are the F1, and `result.aggregate.values` holds
-`threshold`, `precision`, `recall`, `f1` and the per-class table; see
-[Precision, recall and F1](#precision-recall-and-f1). It holds them for a
-PARTIAL result too, so check `result.status` before you read it.
 
 ## Directory Structure
 
