@@ -38,11 +38,13 @@ from .aggregation import (
     AggregationMethod,
     AggregationResult,
     AggregationSpec,
+    Aggregator,
     EvaluationStatus,
     Matches,
     SampleOutput,
     SampleResult,
     SampleStatus,
+    _aggregation_failure,
     aggregate as aggregate_samples,
 )
 from .base import Metric
@@ -195,11 +197,14 @@ class EvaluationConfiguration:
     Retries wait ``min(max_delay, initial_delay * multiplier ** (n - 1))``
     seconds after the ``n``-th failed attempt.
 
-    When ``aggregation_method`` is set, construction validates it together
-    with ``weights``, ``quantile`` and ``thresholds`` through
-    ``AggregationSpec``. ``resolve`` validates the weight count against the
-    sample count, and validates parameters given without a method against the
-    metric's default aggregator.
+    ``aggregation_method`` is the name of a built-in aggregator or an
+    ``Aggregator`` instance: a built-in one, such as ``Quantile(0.9)``, or a
+    custom one. When it is set, construction validates it together with
+    ``weights``, ``quantile`` and ``thresholds`` through ``AggregationSpec``;
+    an instance holds its own parameters and takes none of these.
+    ``resolve`` validates the weight count against the sample count, and
+    validates parameters given without a method against the metric's default
+    aggregator, which is a name or an instance too.
 
     ``matcher`` gives the items of each value to the metric. ``WholeValue``,
     the default, scores each sample as it is. ``LabelSet`` and ``ListItems``
@@ -219,7 +224,7 @@ class EvaluationConfiguration:
     """
 
     max_attempts: int = 3
-    aggregation_method: AggregationMethod | None = None
+    aggregation_method: AggregationMethod | Aggregator | None = None
     weights: tuple[float, ...] | None = None
     quantile: float | None = None
     initial_delay: float = 1.0
@@ -274,12 +279,7 @@ class EvaluationConfiguration:
             raise TypeError("matcher must be a Matcher")
 
         if self.aggregation_method is not None:
-            AggregationSpec(
-                method=self.aggregation_method,
-                weights=self.weights,
-                quantile=self.quantile,
-                thresholds=self.thresholds,
-            )
+            self._spec_for(self.aggregation_method)
 
     def resolve(self, metric: Metric, total_count: int) -> AggregationSpec:
         """Resolve caller overrides and metric metadata into a validated spec."""
@@ -289,14 +289,29 @@ class EvaluationConfiguration:
         if method is None:
             method = "numeric_mean"
 
-        aggregation = AggregationSpec(
+        aggregation = self._spec_for(method)
+        aggregation.validate_for(total_count)
+        return aggregation
+
+    def _spec_for(self, method: object) -> AggregationSpec:
+        """The spec of a method name or an ``Aggregator``, with the parameters."""
+        if isinstance(method, Aggregator) or (
+            isinstance(method, type) and issubclass(method, Aggregator)
+        ):
+            # The spec checks the aggregator and its name, and refuses a class.
+            return AggregationSpec(
+                method=getattr(method, "name", None),
+                weights=self.weights,
+                quantile=self.quantile,
+                thresholds=self.thresholds,
+                aggregator=method,
+            )
+        return AggregationSpec(
             method=method,
             weights=self.weights,
             quantile=self.quantile,
             thresholds=self.thresholds,
         )
-        aggregation.validate_for(total_count)
-        return aggregation
 
 
 @dataclass(frozen=True)
@@ -306,9 +321,10 @@ class MetricEvaluationResult:
     ``score`` is set only when the status is COMPLETED, so a score that leaves
     out samples never reads as a complete one; ``partial_score`` is set only
     when the status is PARTIAL. Each is a float, the F1 at the first threshold
-    for a ``prf`` aggregate. ``aggregate.score`` holds the score of the
-    completed samples with either status, and ``aggregate.values`` the
-    precision, recall and F1 of a ``prf`` aggregate.
+    for a ``prf`` aggregate. ``values`` and ``partial_values`` follow the same
+    rule for the precision, recall and F1 of a ``prf`` aggregate, and are
+    None for any other aggregator. ``aggregate.score`` and
+    ``aggregate.values`` hold them with either status.
     """
 
     metric_name: str
@@ -331,6 +347,20 @@ class MetricEvaluationResult:
         """The score of the completed samples, set only when the status is PARTIAL."""
         if self.aggregate.status is EvaluationStatus.PARTIAL:
             return self.aggregate.score
+        return None
+
+    @property
+    def values(self) -> dict | None:
+        """The ``prf`` values over every sample, set only when the status is COMPLETED."""
+        if self.aggregate.status is EvaluationStatus.COMPLETED:
+            return self.aggregate.values
+        return None
+
+    @property
+    def partial_values(self) -> dict | None:
+        """The ``prf`` values of the completed samples, set only when the status is PARTIAL."""
+        if self.aggregate.status is EvaluationStatus.PARTIAL:
+            return self.aggregate.values
         return None
 
     def __post_init__(self) -> None:
@@ -615,9 +645,9 @@ def evaluate_metric(
     else:
         _score_again(metric_name, samples, outcomes, score, failures)
         sample_results = _continued_results(samples, outcomes)
-    _log_failures(metric_name, sample_results)
     # In both modes, the score comes from the completed samples, however few.
-    aggregate = aggregate_samples(sample_results, aggregation)
+    aggregate = _aggregate_scored(metric_name, sample_results, aggregation)
+    _log_failures(metric_name, sample_results, aggregate)
     return MetricEvaluationResult(
         metric_name=metric_name,
         samples=sample_results,
@@ -719,15 +749,22 @@ def _score_again(
     and ``outcomes`` gets its new result or error. The pass ends at the first
     sample that fails again, so a quota that is still exhausted costs one
     more sample, and it does not run after a stop. Continue mode only.
+
+    A sample whose call timed out on each attempt stays out of the pass: one
+    sample at a time does not shorten a reply, so it would time out again, at
+    up to the read timeout per attempt, and end the pass before the throttled
+    samples behind it.
     """
     if failures.stopped:
         return
-    again = [
-        sample
-        for sample in samples
-        if isinstance(outcomes.get(sample.ordinal), Exception)
-        and _classify_failure(outcomes[sample.ordinal])[0]
-    ]
+    again = []
+    for sample in samples:
+        outcome = outcomes.get(sample.ordinal)
+        if not isinstance(outcome, Exception):
+            continue
+        transient, category = _classify_failure(outcome)
+        if transient and category not in _TIMEOUT_CATEGORIES:
+            again.append(sample)
     if not again:
         return
     logger.warning(
@@ -814,6 +851,31 @@ def _skipped_result(sample: EvaluationSample) -> SampleResult:
     )
 
 
+def _aggregate_scored(
+    metric_name: str,
+    results: tuple[SampleResult, ...],
+    aggregation: AggregationSpec,
+) -> AggregationResult:
+    """Aggregate the scored samples, or record why their aggregation failed.
+
+    By then every sample made its calls, so an error of the aggregation, such
+    as one that a custom ``reduce`` raises, gives a FAILED aggregate with that
+    error instead of an exception that would discard the sample results. The
+    log line names the error category, not the message, which can quote data.
+    """
+    try:
+        return aggregate_samples(results, aggregation)
+    except Exception as error:
+        category = _classify_failure(error)[1]
+        logger.warning(
+            "%s: the aggregation failed with %s; its %d sample results are kept",
+            metric_name,
+            category,
+            len(results),
+        )
+        return _aggregation_failure(results, aggregation, _safe_error(error), category)
+
+
 def _failure_categories(results: tuple[SampleResult, ...]) -> str:
     """The failed samples by error category, the most frequent first.
 
@@ -830,12 +892,17 @@ def _failure_categories(results: tuple[SampleResult, ...]) -> str:
     )
 
 
-def _log_failures(metric_name: str, results: tuple[SampleResult, ...]) -> None:
+def _log_failures(
+    metric_name: str,
+    results: tuple[SampleResult, ...],
+    aggregate: AggregationResult,
+) -> None:
     """Log one line with the outcome of a metric that has failed samples.
 
     The line counts the completed samples, which alone give the score, the
     failed ones by error category and the skipped ones, and says whether the
-    metric has a score or failed because no sample completed.
+    metric has a score or failed, because no sample completed or because the
+    aggregation of the completed ones failed.
     """
     failed = sum(result.status is SampleStatus.FAILED for result in results)
     if not failed:
@@ -850,9 +917,9 @@ def _log_failures(metric_name: str, results: tuple[SampleResult, ...]) -> None:
         failed,
         _failure_categories(results),
         skipped,
-        "the score comes from the completed samples"
-        if completed
-        else "the metric failed",
+        "the metric failed"
+        if aggregate.status is EvaluationStatus.FAILED
+        else "the score comes from the completed samples",
     )
 
 
@@ -1175,6 +1242,12 @@ _TRANSIENT_TRANSPORT_EXCEPTIONS = (
     ConnectTimeoutError,
     ReadTimeoutError,
     ConnectionClosedError,
+)
+# The transient categories of a call whose reply took too long: the model's
+# own timeout, and the client's read timeout. The engine retries them, but
+# ``_score_again`` leaves a sample that failed with one out of its pass.
+_TIMEOUT_CATEGORIES = frozenset(
+    {"bedrock:ModelTimeoutException", "transport:ReadTimeoutError"}
 )
 
 

@@ -9,6 +9,7 @@ Verifies that run_metrics works end-to-end, loads custom metrics only from
 
 import ast
 import base64
+import dataclasses
 import importlib.util
 import json
 import logging
@@ -31,9 +32,9 @@ import pytest
 
 import metric_library.metrics  # noqa: F401 - registers built-in metrics
 from metric_library.core.aggregation import (
-    Matches,
-    SampleResult,
-    SampleStatus,
+    Aggregator,
+    EvaluationStatus,
+    aggregate as aggregate_samples,
     median,
     numeric_mean,
     prf,
@@ -44,6 +45,7 @@ from metric_library.core.data import Modality
 from metric_library.core.data.text_data import TextData
 from metric_library.core.data_handler import DataHandler
 from metric_library.core.registry import MetricRegistry
+from metric_library.run_metrics import sample_results
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -83,6 +85,7 @@ SAMPLE_ENTRY_KEYS = {
     "matches",
     "item_scores",
     "reasoning",
+    "details",
 }
 
 # The labels matcher on the ``A/A, B/B, C/D`` records of ``sample_data``: one
@@ -183,34 +186,6 @@ def _run_metrics(args, extra_pythonpath=None, cwd=None, env=None, stdout=None):
         cwd=cwd or str(REPO_ROOT),
         env=env,
     )
-
-
-def _sample_results(entries):
-    """Rebuild the engine's ``SampleResult`` objects from ``data.samples[name]``.
-
-    The public aggregators consume ``SampleResult`` sequences, so this lets a
-    test feed the per-sample entries of an envelope back into the aggregator
-    the CLI claims to have applied. An entry's ``matches`` mapping becomes the
-    sample's ``Matches`` records, which the ``prf`` aggregator reads.
-    """
-    return [
-        SampleResult(
-            sample_id=entry["sample_id"],
-            ordinal=ordinal,
-            status=SampleStatus(entry["status"]),
-            score=entry["score"],
-            error=entry["error"],
-            matches=(
-                {
-                    item_class: Matches(**record)
-                    for item_class, record in entry["matches"].items()
-                }
-                if entry["matches"] is not None
-                else None
-            ),
-        )
-        for ordinal, entry in enumerate(entries)
-    ]
 
 
 def _run_evaluation(
@@ -391,6 +366,7 @@ class TestEndToEnd:
                 "matches": None,
                 "item_scores": None,
                 "reasoning": None,
+                "details": None,
             },
             {
                 "sample_id": "2",
@@ -401,6 +377,7 @@ class TestEndToEnd:
                 "matches": None,
                 "item_scores": None,
                 "reasoning": None,
+                "details": None,
             },
             {
                 "sample_id": "3",
@@ -411,6 +388,7 @@ class TestEndToEnd:
                 "matches": None,
                 "item_scores": None,
                 "reasoning": None,
+                "details": None,
             },
         ]
         mean_score = sum(entry["score"] for entry in accuracy_samples) / len(
@@ -454,7 +432,7 @@ class TestEndToEnd:
         for name, scores in expected_samples.items():
             assert [entry["sample_id"] for entry in samples[name]] == ["1", "2", "3"]
             assert [entry["score"] for entry in samples[name]] == scores, name
-            aggregate = numeric_mean(_sample_results(samples[name]))
+            aggregate = numeric_mean(sample_results(samples[name]))
             assert results[name] == aggregate.score, name
         assert results["RootMeanSquaredError"] == 10.0
         assert results["MeanSquaredError"] == pytest.approx(500 / 3)
@@ -1108,6 +1086,7 @@ class TestEndToEnd:
                 "matches": None,
                 "item_scores": None,
                 "reasoning": None,
+                "details": None,
             },
             {
                 "sample_id": "2",
@@ -1118,6 +1097,7 @@ class TestEndToEnd:
                 "matches": None,
                 "item_scores": None,
                 "reasoning": None,
+                "details": None,
             },
             {
                 "sample_id": "3",
@@ -1128,6 +1108,7 @@ class TestEndToEnd:
                 "matches": None,
                 "item_scores": None,
                 "reasoning": None,
+                "details": None,
             },
         ]
         accuracy_samples = partial_output["data"]["samples"]["Accuracy"]
@@ -1292,6 +1273,7 @@ class TestEndToEnd:
                 "matches": None,
                 "item_scores": None,
                 "reasoning": None,
+                "details": None,
             }
             for sample_id in ("r-a", "r-b", "r-c")
         ]
@@ -1574,7 +1556,7 @@ class TestAggregationMethodsOption:
             assert results[name] == expected, name
             # The per-sample entries do not depend on the aggregation method.
             assert [entry["score"] for entry in samples[name]] == [1.0, 1.0, 0.0]
-            aggregate = aggregator(_sample_results(samples[name]))
+            aggregate = aggregator(sample_results(samples[name]))
             assert results[name] == pytest.approx(aggregate.score), name
         assert json.loads(output_path.read_text()) == output
 
@@ -1641,7 +1623,7 @@ class TestAggregationMethodsOption:
             assert results[name] == score, name
             # The per-sample entries do not depend on the aggregation method.
             assert [entry["score"] for entry in samples[name]] == [1.0, 1.0, 0.0]
-            aggregate = aggregator(_sample_results(samples[name]))
+            aggregate = aggregator(sample_results(samples[name]))
             assert results[name] == pytest.approx(aggregate.score), name
         assert json.loads(output_path.read_text()) == output
 
@@ -1855,7 +1837,7 @@ class TestWeightKeyOption:
         for name in ("Accuracy", "TextExactMatch"):
             assert results[name] == pytest.approx(0.5), name
             assert [entry["score"] for entry in samples[name]] == [1.0, 1.0, 0.0]
-            aggregate = weighted_mean(_sample_results(samples[name]), [1.0, 1.0, 2.0])
+            aggregate = weighted_mean(sample_results(samples[name]), [1.0, 1.0, 2.0])
             assert results[name] == pytest.approx(aggregate.score), name
         assert json.loads(output_path.read_text()) == output
 
@@ -2060,7 +2042,7 @@ class TestPrfCli:
         assert [entry["status"] for entry in prf_entries] == ["completed"] * 3
         assert [entry["score"] for entry in prf_entries] == [1.0, 1.0, 0.0]
         assert [entry["matches"] for entry in prf_entries] == SMALL_FIXTURE_MATCHES
-        aggregate = prf(_sample_results(prf_entries))
+        aggregate = prf(sample_results(prf_entries))
         assert aggregate.values == results["Accuracy"]
         assert json.loads(output_path.read_text()) == output
 
@@ -2293,7 +2275,7 @@ class TestMatcherOption:
             },
             "per": {"scores": [[0.5]], "n_pred": 1, "n_ref": 1},
         }
-        assert prf(_sample_results([entry]), thresholds=(0.5, 0.8)).values == values
+        assert prf(sample_results([entry]), thresholds=(0.5, 0.8)).values == values
         assert json.loads(output_path.read_text()) == output
 
     def test_each_prf_entry_keeps_its_own_matcher(self, tmp_path):
@@ -2432,7 +2414,7 @@ class TestPrfExamples:
                 "refund": {"scores": [], "n_pred": 0, "n_ref": 1},
             },
         }
-        assert prf(_sample_results(entries)).values == values
+        assert prf(sample_results(entries)).values == values
         assert json.loads(output_path.read_text()) == output
 
         # A run names each metric once: a second exact metric gives the prf
@@ -4276,6 +4258,493 @@ class TestListMetrics:
         assert "usage:" in result.stderr
         assert message in result.stderr
         assert result.stdout == ""
+
+
+class TestAggregatorInstanceDefaults:
+    """A plugin metric can default to an Aggregator instance, built-in or custom.
+
+    Both plugin metrics score ``1.0, 1.0, 0.0`` on ``sample_data``.
+    """
+
+    PLUGIN = """\
+        from dataclasses import dataclass
+
+        from metric_library import Aggregator, Quantile, WeightedMean
+        from metric_library.core.base import Metric
+        from metric_library.core.registry import MetricRegistry
+
+
+        @dataclass(frozen=True)
+        class ShareAtLeast(Aggregator):
+            threshold: float
+            name = "share_at_least"
+
+            def reduce(self, completed):
+                passed = sum(s.score >= self.threshold for s in completed)
+                return passed / len(completed)
+
+
+        class Exact(Metric):
+            def compute(self, sample, client):
+                prediction = sample.prediction.get_raw_data()
+                return float(prediction == sample.reference.get_raw_data())
+
+
+        @MetricRegistry.register
+        class ExactShare(Exact):
+            \"\"\"The share of exact matches, by a custom aggregator.\"\"\"
+
+            default_aggregation_method = ShareAtLeast(1.0)
+
+
+        @MetricRegistry.register
+        class ExactTop(Exact):
+            \"\"\"The highest exact-match score, by Quantile(1.0).\"\"\"
+
+            default_aggregation_method = Quantile(1.0)
+
+
+        @MetricRegistry.register
+        class ExactWeighted(Exact):
+            \"\"\"The exact-match rate with the third record weighted twice.\"\"\"
+
+            default_aggregation_method = WeightedMean((1, 1, 2))
+
+
+        @MetricRegistry.register
+        class ExactNoThreshold(Exact):
+            \"\"\"A parameter that strict JSON cannot hold.\"\"\"
+
+            default_aggregation_method = ShareAtLeast(float("nan"))
+    """
+
+    def _plugin(self, tmp_path):
+        path = tmp_path / "custom_metrics.py"
+        path.write_text(textwrap.dedent(self.PLUGIN))
+        return str(path)
+
+    def test_the_run_scores_and_records_each_default(self, sample_data, tmp_path):
+        output_path = tmp_path / "result.json"
+
+        result = _run_evaluation(
+            sample_data,
+            output_path,
+            "ExactShare,ExactTop",
+            "--custom-metrics-path",
+            self._plugin(tmp_path),
+        )
+
+        assert result.returncode == 0, result.stderr
+        output = _full_output(result, output_path)
+        assert output["data"]["results"] == {
+            "ExactShare": pytest.approx(2 / 3),
+            "ExactTop": 1.0,
+        }
+        # An instance gives its own parameters, not the CLI options: a built-in
+        # one under the CLI's entry names, a custom one under
+        # aggregator_parameters.
+        assert output["meta"]["metrics"] == {
+            "ExactShare": {
+                "aggregation_method": "share_at_least",
+                "matcher": "whole",
+                "aggregator_parameters": {"threshold": 1.0},
+            },
+            "ExactTop": {
+                "aggregation_method": "quantile",
+                "matcher": "whole",
+                "quantile": 1.0,
+            },
+        }
+
+    def test_meta_records_the_weights_of_a_weighted_mean_default(
+        self, sample_data, tmp_path
+    ):
+        output_path = tmp_path / "result.json"
+
+        result = _run_evaluation(
+            sample_data,
+            output_path,
+            "ExactWeighted",
+            "--custom-metrics-path",
+            self._plugin(tmp_path),
+        )
+
+        assert result.returncode == 0, result.stderr
+        output = _full_output(result, output_path)
+        # (1.0 * 1 + 1.0 * 1 + 0.0 * 2) / 4
+        assert output["data"]["results"] == {"ExactWeighted": 0.5}
+        assert output["meta"]["metrics"]["ExactWeighted"] == {
+            "aggregation_method": "weighted_mean",
+            "matcher": "whole",
+            "weights": [1.0, 1.0, 2.0],
+        }
+
+    def test_a_parameter_that_json_cannot_hold_is_recorded_by_its_repr(
+        self, sample_data, tmp_path
+    ):
+        output_path = tmp_path / "result.json"
+
+        result = _run_evaluation(
+            sample_data,
+            output_path,
+            "ExactNoThreshold",
+            "--custom-metrics-path",
+            self._plugin(tmp_path),
+            "--stdout",
+            "full",
+        )
+
+        # The envelope is strict JSON, so NaN reaches it as a string.
+        assert result.returncode == 0, result.stderr
+        output = json.loads(output_path.read_text())
+        assert output["data"]["results"] == {"ExactNoThreshold": 0.0}
+        assert output["meta"]["metrics"]["ExactNoThreshold"] == {
+            "aggregation_method": "share_at_least",
+            "matcher": "whole",
+            "aggregator_parameters": {"threshold": "nan"},
+        }
+        assert json.loads(result.stdout) == output
+
+    def test_a_list_inside_itself_is_recorded_by_its_repr(self):
+        from metric_library.run_metrics import _aggregator_parameters
+
+        @dataclasses.dataclass(frozen=True)
+        class Labeled(Aggregator):
+            labels: list
+            name = "labeled"
+
+            def reduce(self, completed):
+                return 0.0
+
+        labels = ["a"]
+        labels.append(labels)
+
+        parameters = _aggregator_parameters(Labeled(labels))
+
+        assert parameters == {
+            "aggregator_parameters": {"labels": ["a", "['a', [...]]"]}
+        }
+        json.dumps(parameters, allow_nan=False)
+
+    def test_a_field_that_the_repr_leaves_out_is_left_out(self):
+        from metric_library.run_metrics import _aggregator_parameters
+
+        @dataclasses.dataclass(frozen=True)
+        class WithToken(Aggregator):
+            threshold: float
+            token: str = dataclasses.field(repr=False)
+            name = "with_token"
+
+            def reduce(self, completed):
+                return 0.0
+
+        assert _aggregator_parameters(WithToken(0.5, "secret-value")) == {
+            "aggregator_parameters": {"threshold": 0.5}
+        }
+
+    def test_an_object_with_the_default_repr_is_recorded_by_its_type(self):
+        from metric_library.run_metrics import _aggregator_parameters
+
+        class Rule:
+            pass
+
+        def ascending(scores):
+            return sorted(scores)
+
+        @dataclasses.dataclass(frozen=True)
+        class Ruled(Aggregator):
+            rule: object
+            order: object
+            name = "ruled"
+
+            def reduce(self, completed):
+                return 0.0
+
+        # Their repr holds an address, which changes from run to run.
+        assert _aggregator_parameters(Ruled(Rule(), ascending)) == {
+            "aggregator_parameters": {
+                "rule": f"{Rule.__module__}.{Rule.__qualname__}",
+                "order": f"{ascending.__module__}.{ascending.__qualname__}",
+            }
+        }
+
+    def test_an_aggregator_on_the_command_line_beats_the_default(
+        self, sample_data, tmp_path
+    ):
+        output_path = tmp_path / "result.json"
+
+        result = _run_evaluation(
+            sample_data,
+            output_path,
+            "ExactShare,ExactTop",
+            "--custom-metrics-path",
+            self._plugin(tmp_path),
+            "--aggregation-methods",
+            "numeric_mean",
+        )
+
+        assert result.returncode == 0, result.stderr
+        output = _full_output(result, output_path)
+        assert output["data"]["results"] == {
+            "ExactShare": pytest.approx(2 / 3),
+            "ExactTop": pytest.approx(2 / 3),
+        }
+        assert {
+            name: entry["aggregation_method"]
+            for name, entry in output["meta"]["metrics"].items()
+        } == {"ExactShare": "numeric_mean", "ExactTop": "numeric_mean"}
+
+    def test_a_failed_aggregation_keeps_the_samples_in_the_envelope(
+        self, sample_data, tmp_path
+    ):
+        plugin = tmp_path / "custom_metrics.py"
+        plugin.write_text(
+            textwrap.dedent(self.PLUGIN)
+            + textwrap.dedent("""\
+
+
+                class NeedsEdits(Aggregator):
+                    name = "needs_edits"
+
+                    def reduce(self, completed):
+                        return sum(s.details["edits"] for s in completed)
+
+
+                @MetricRegistry.register
+                class ExactEdits(Exact):
+                    \"\"\"An aggregator that reads details the metric does not write.\"\"\"
+
+                    default_aggregation_method = NeedsEdits()
+            """)
+        )
+        output_path = tmp_path / "result.json"
+
+        result = _run_evaluation(
+            sample_data,
+            output_path,
+            "ExactEdits,ExactTop",
+            "--custom-metrics-path",
+            str(plugin),
+        )
+
+        # One metric has a score and one failed: the run is partial.
+        assert result.returncode == 2, result.stderr
+        output = _full_output(result, output_path)
+        failure = (
+            "aggregation failed with exception:TypeError: "
+            "'NoneType' object is not subscriptable"
+        )
+        assert output["status"] == "partial"
+        assert output["data"]["results"] == {
+            "ExactEdits": {"error": failure},
+            "ExactTop": 1.0,
+        }
+        assert output["data"]["status"] == {
+            "ExactEdits": "failed",
+            "ExactTop": "completed",
+        }
+        assert output["errors"] == [f"ExactEdits: {failure}"]
+        # The samples of the failed aggregation are kept, with their scores.
+        assert [
+            (entry["status"], entry["score"])
+            for entry in output["data"]["samples"]["ExactEdits"]
+        ] == [("completed", 1.0), ("completed", 1.0), ("completed", 0.0)]
+        assert output["data"]["coverage"]["ExactEdits"] == {
+            "succeeded": 3,
+            "failed": 0,
+            "skipped": 0,
+            "coverage": 1.0,
+        }
+        assert (
+            "ExactEdits: the aggregation failed with exception:TypeError; "
+            "its 3 sample results are kept"
+        ) in result.stderr
+
+    def test_the_list_names_each_default(self, tmp_path):
+        result = _run_metrics(
+            [
+                "--list-metrics",
+                "--metrics",
+                "ExactShare,ExactTop",
+                "--custom-metrics-path",
+                self._plugin(tmp_path),
+            ]
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert [
+            (entry["name"], entry["default_aggregation_method"])
+            for entry in json.loads(result.stdout)
+        ] == [("ExactShare", "share_at_least"), ("ExactTop", "quantile")]
+
+
+@dataclasses.dataclass(frozen=True)
+class PooledRecall(Aggregator):
+    """The README aggregator of ``WordRecall``: the words found over all words."""
+
+    name = "pooled_recall"
+
+    def reduce(self, completed):
+        found = sum(sample.details["found"] for sample in completed)
+        words = sum(sample.details["words"] for sample in completed)
+        return found / words if words else 1.0
+
+
+class TestReadmeCustomAggregators:
+    """The two custom aggregator examples of the README, on its two records.
+
+    ``TextFuzzyMatch`` scores them 0.5 and 1.0, and ``WordRecall`` 4 of 6 and
+    2 of 2 words.
+    """
+
+    PLUGIN = """\
+        from dataclasses import dataclass
+
+        from metric_library import Aggregator, SampleOutput
+        from metric_library.core.base import Metric
+        from metric_library.core.registry import MetricRegistry
+        from metric_library.metrics.match import TextFuzzyMatch
+
+
+        @dataclass(frozen=True)
+        class PassRate(Aggregator):
+            threshold: float
+            name = "pass_rate"
+
+            def reduce(self, completed):
+                passed = sum(sample.score >= self.threshold for sample in completed)
+                return passed / len(completed)
+
+
+        @MetricRegistry.register
+        class TextFuzzyPassRate(TextFuzzyMatch):
+            default_aggregation_method = PassRate(0.9)
+
+
+        @dataclass(frozen=True)
+        class PooledRecall(Aggregator):
+            name = "pooled_recall"
+
+            def reduce(self, completed):
+                found = sum(sample.details["found"] for sample in completed)
+                words = sum(sample.details["words"] for sample in completed)
+                return found / words if words else 1.0
+
+
+        @MetricRegistry.register
+        class WordRecall(Metric):
+            default_aggregation_method = PooledRecall()
+
+            def compute(self, sample, client):
+                reference = str(sample.reference.get_raw_data()).split()
+                prediction = set(str(sample.prediction.get_raw_data()).split())
+                found = sum(word in prediction for word in reference)
+                return SampleOutput(
+                    score=found / len(reference) if reference else 1.0,
+                    details={"found": found, "words": len(reference)},
+                )
+    """
+
+    def _run(self, tmp_path, metrics, *extra_args, plugin=None):
+        data_path = tmp_path / "data.json"
+        data_path.write_text(
+            json.dumps(
+                [
+                    {"pred": "the cat sat", "gold": "the cat sat on the mat"},
+                    {"pred": "a dog", "gold": "a dog"},
+                ]
+            )
+        )
+        plugin_path = tmp_path / "custom_metrics.py"
+        plugin_path.write_text(textwrap.dedent(plugin or self.PLUGIN))
+        output_path = tmp_path / "result.json"
+        result = _run_evaluation(
+            data_path,
+            output_path,
+            metrics,
+            "--custom-metrics-path",
+            str(plugin_path),
+            *extra_args,
+        )
+        return result, output_path
+
+    def test_the_examples_give_the_scores_of_the_readme(self, tmp_path):
+        result, output_path = self._run(
+            tmp_path, "TextFuzzyPassRate,TextFuzzyMatch,WordRecall"
+        )
+
+        assert result.returncode == 0, result.stderr
+        output = _full_output(result, output_path)
+        assert output["data"]["results"] == {
+            "TextFuzzyPassRate": 0.5,
+            "TextFuzzyMatch": 0.75,
+            "WordRecall": 0.75,
+        }
+        assert output["meta"]["metrics"]["TextFuzzyPassRate"] == {
+            "aggregation_method": "pass_rate",
+            "matcher": "whole",
+            "aggregator_parameters": {"threshold": 0.9},
+        }
+        assert output["meta"]["metrics"]["WordRecall"]["aggregation_method"] == (
+            "pooled_recall"
+        )
+        # Each metric keeps its default, so no line warns of a replaced one.
+        assert "replaces its default aggregator" not in result.stderr
+
+    def test_an_entry_that_replaces_an_aggregator_default_logs_a_warning(
+        self, tmp_path
+    ):
+        result, output_path = self._run(
+            tmp_path,
+            "TextFuzzyPassRate,TextFuzzyMatch,WordRecall",
+            "--aggregation-methods",
+            "numeric_mean",
+        )
+
+        # The one entry applies to every metric: each reports its mean.
+        assert result.returncode == 0, result.stderr
+        output = _full_output(result, output_path)
+        assert output["data"]["results"] == {
+            "TextFuzzyPassRate": 0.75,
+            "TextFuzzyMatch": 0.75,
+            "WordRecall": pytest.approx(5 / 6),
+        }
+        assert [
+            line
+            for line in result.stderr.splitlines()
+            if "replaces its default aggregator" in line
+        ] == [
+            "TextFuzzyPassRate: --aggregation-methods numeric_mean replaces its "
+            "default aggregator pass_rate for this run",
+            "WordRecall: --aggregation-methods numeric_mean replaces its "
+            "default aggregator pooled_recall for this run",
+        ]
+
+    def test_a_failed_aggregation_reruns_on_the_samples_of_the_output_file(
+        self, tmp_path
+    ):
+        # The aggregator reads "word", a key that the metric does not write.
+        broken = self.PLUGIN.replace('details["words"]', 'details["word"]')
+        assert broken != self.PLUGIN
+        result, output_path = self._run(tmp_path, "WordRecall", plugin=broken)
+
+        assert result.returncode == 1, result.stderr
+        output = _full_output(result, output_path)
+        assert output["data"]["results"] == {
+            "WordRecall": {
+                "error": "aggregation failed with exception:KeyError: 'word'"
+            }
+        }
+        # The entries hold the details that the aggregator reads, so the fixed
+        # one scores the samples with no new metric call.
+        entries = output["data"]["samples"]["WordRecall"]
+        assert [entry["details"] for entry in entries] == [
+            {"found": 4, "words": 6},
+            {"found": 2, "words": 2},
+        ]
+        rerun = aggregate_samples(sample_results(entries), PooledRecall())
+        assert rerun.status is EvaluationStatus.COMPLETED
+        assert rerun.score == 0.75
 
 
 class TestCustomMetricsNoOp:

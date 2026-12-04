@@ -18,7 +18,7 @@ import threading
 import time
 import warnings
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from unittest.mock import Mock, call
 
 import pytest
@@ -56,6 +56,13 @@ from metric_library import (
     prf,
     quantile,
     weighted_mean,
+)
+from metric_library.core.aggregation import (
+    AggregationSpec,
+    Aggregator,
+    Quantile,
+    WeightedMean,
+    aggregate,
 )
 from metric_library.core.base import Metric
 from metric_library.core.data import Modality, factory
@@ -1580,6 +1587,398 @@ class TestAggregationMethodDispatch:
         client_factory.assert_not_called()
 
 
+@dataclass(frozen=True)
+class TopScore(Aggregator):
+    """Fixture: a custom aggregator, the highest completed score."""
+
+    name = "top_score"
+
+    def reduce(self, completed):
+        return max(sample.score for sample in completed)
+
+
+@dataclass(frozen=True)
+class NamedLike(Aggregator):
+    """Fixture: a custom aggregator under any ``name``, right or wrong."""
+
+    name: str
+
+    def reduce(self, completed):
+        return 0.0
+
+
+class PriorityWeights(WeightedMean):
+    """Fixture: ``WeightedMean`` under a name of its own, so a custom aggregator."""
+
+    name = "priority_weights"
+
+
+class QuantileByDefaultMetric(SequenceMetric):
+    """Fixture: ``SequenceMetric`` whose default aggregator is ``Quantile(1.0)``."""
+
+    default_aggregation_method = Quantile(1.0)
+
+
+class TopScoreByDefaultMetric(SequenceMetric):
+    """Fixture: ``SequenceMetric`` whose default aggregator is a custom one."""
+
+    default_aggregation_method = TopScore()
+
+
+class ClassByDefaultMetric(SequenceMetric):
+    """Fixture: names the ``Quantile`` class, not an instance, as its default."""
+
+    default_aggregation_method = Quantile
+
+
+def _no_client():
+    return Mock(side_effect=AssertionError("client must not run"))
+
+
+class TestAggregatorInstances:
+    """A caller or a metric chooses an aggregator as an Aggregator instance.
+
+    A built-in instance, such as ``Quantile(0.5)``, is its name and its
+    parameters; a custom one is scored by its own ``reduce``. The scores below
+    come from ``SequenceMetric`` with the outcomes 0.1, 0.2 and 0.9.
+    """
+
+    def _evaluate(self, monkeypatch, metric_class, configuration, outcomes=None):
+        _register(monkeypatch, metric_class)
+        client_factory, _ = _sequence_client(outcomes or [0.1, 0.2, 0.9])
+        return MetricRegistry.compute_metric(
+            metric_class.__name__,
+            _texts(["a", "b", "c"]),
+            [],
+            configuration=configuration,
+            client_factory=client_factory,
+        )
+
+    def test_a_built_in_instance_is_its_name_and_parameter(self, monkeypatch):
+        by_instance = self._evaluate(
+            monkeypatch,
+            SequenceMetric,
+            EvaluationConfiguration(aggregation_method=Quantile(0.5)),
+        )
+        by_name = self._evaluate(
+            monkeypatch,
+            SequenceMetric,
+            EvaluationConfiguration(aggregation_method="quantile", quantile=0.5),
+        )
+
+        assert by_instance.aggregate == by_name.aggregate
+        assert by_instance.aggregate.method == "quantile"
+        assert by_instance.score == pytest.approx(0.2)
+
+    def test_a_custom_instance_reduces_the_completed_samples(self, monkeypatch):
+        result = self._evaluate(
+            monkeypatch,
+            SequenceMetric,
+            EvaluationConfiguration(aggregation_method=TopScore()),
+            outcomes=[0.1, ValueError("judge returned no score"), 0.9],
+        )
+
+        assert result.aggregate.method == "top_score"
+        assert result.status is EvaluationStatus.PARTIAL
+        assert result.partial_score == 0.9
+        assert result.aggregate.coverage == pytest.approx(2 / 3)
+        assert result.aggregate == aggregate(result.samples, TopScore())
+
+    @pytest.mark.parametrize(
+        ("metric_class", "method", "score"),
+        [
+            pytest.param(QuantileByDefaultMetric, "quantile", 0.9, id="built-in"),
+            pytest.param(TopScoreByDefaultMetric, "top_score", 0.9, id="custom"),
+        ],
+    )
+    def test_a_metric_defaults_to_an_instance(
+        self, monkeypatch, metric_class, method, score
+    ):
+        result = self._evaluate(monkeypatch, metric_class, None)
+
+        assert result.aggregate.method == method
+        assert result.score == pytest.approx(score)
+
+    def test_a_metric_default_instance_keeps_its_parameter(self, monkeypatch):
+        result = self._evaluate(monkeypatch, QuantileByDefaultMetric, None)
+
+        assert result.aggregate.spec == AggregationSpec(method="quantile", quantile=1.0)
+
+    @pytest.mark.parametrize(
+        ("metric_class", "configuration", "method", "score"),
+        [
+            pytest.param(
+                TopScoreByDefaultMetric,
+                EvaluationConfiguration(aggregation_method="median"),
+                "median",
+                0.2,
+                id="name-beats-instance-default",
+            ),
+            pytest.param(
+                MedianByDefaultMetric,
+                EvaluationConfiguration(aggregation_method=TopScore()),
+                "top_score",
+                0.9,
+                id="instance-beats-name-default",
+            ),
+            pytest.param(
+                QuantileByDefaultMetric,
+                EvaluationConfiguration(aggregation_method=Quantile(0.0)),
+                "quantile",
+                0.1,
+                id="instance-beats-instance-default",
+            ),
+        ],
+    )
+    def test_the_caller_choice_beats_the_metric_default(
+        self, monkeypatch, metric_class, configuration, method, score
+    ):
+        result = self._evaluate(monkeypatch, metric_class, configuration)
+
+        assert result.aggregate.method == method
+        assert result.score == pytest.approx(score)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "error", "message"),
+        [
+            pytest.param(
+                {"aggregation_method": Quantile},
+                TypeError,
+                r"not the class Quantile; use Quantile\(\)",
+                id="built-in-class",
+            ),
+            pytest.param(
+                {"aggregation_method": TopScore},
+                TypeError,
+                r"not the class TopScore; use TopScore\(\)",
+                id="custom-class",
+            ),
+            pytest.param(
+                {"aggregation_method": Quantile(0.5), "quantile": 0.5},
+                ValueError,
+                "set the parameters of quantile on the aggregator or on the spec",
+                id="built-in-instance-and-parameter",
+            ),
+            pytest.param(
+                {"aggregation_method": TopScore(), "weights": (1.0,)},
+                ValueError,
+                "top_score does not accept aggregation parameters",
+                id="custom-instance-and-parameter",
+            ),
+            pytest.param(
+                {"aggregation_method": NamedLike("Top Score")},
+                ValueError,
+                "must have lowercase letters, digits and underscores",
+                id="bad-name",
+            ),
+            pytest.param(
+                {"aggregation_method": NamedLike("median")},
+                ValueError,
+                "'median' is a built-in aggregator",
+                id="built-in-name",
+            ),
+        ],
+    )
+    def test_a_wrong_caller_aggregator_fails_at_construction(
+        self, kwargs, error, message
+    ):
+        with pytest.raises(error, match=message):
+            EvaluationConfiguration(**kwargs)
+
+    @pytest.mark.parametrize(
+        ("metric_class", "configuration", "error", "message"),
+        [
+            pytest.param(
+                ClassByDefaultMetric,
+                None,
+                TypeError,
+                r"not the class Quantile; use Quantile\(\)",
+                id="class-as-metric-default",
+            ),
+            pytest.param(
+                QuantileByDefaultMetric,
+                EvaluationConfiguration(quantile=0.5),
+                ValueError,
+                "set the parameters of quantile on the aggregator or on the spec",
+                id="parameter-for-an-instance-default",
+            ),
+            pytest.param(
+                SequenceMetric,
+                EvaluationConfiguration(aggregation_method=WeightedMean((1.0, 2.0))),
+                ValueError,
+                "weights must align one-for-one with all samples",
+                id="weights-of-an-instance",
+            ),
+            pytest.param(
+                SequenceMetric,
+                EvaluationConfiguration(aggregation_method=PriorityWeights((1.0, 2.0))),
+                ValueError,
+                "weights must align one-for-one with all samples",
+                id="weights-of-a-renamed-subclass",
+            ),
+        ],
+    )
+    def test_a_wrong_aggregator_fails_before_any_compute_call(
+        self, monkeypatch, metric_class, configuration, error, message
+    ):
+        name = _register(monkeypatch, metric_class)
+        client_factory = _no_client()
+
+        with pytest.raises(error, match=message):
+            MetricRegistry.compute_metric(
+                name,
+                _texts(["a", "b", "c"]),
+                [],
+                configuration=configuration,
+                client_factory=client_factory,
+            )
+        client_factory.assert_not_called()
+
+        results = MetricRegistry.batch_compute(
+            [name],
+            _texts(["a", "b", "c"]),
+            [],
+            configuration=configuration,
+            client_factory=client_factory,
+        )
+        assert message.replace("\\", "") in results[name]["error"]
+        client_factory.assert_not_called()
+
+    def test_an_error_in_reduce_keeps_the_scored_samples(self, monkeypatch, caplog):
+        @dataclass(frozen=True)
+        class NeedsEdits(Aggregator):
+            name = "needs_edits"
+
+            def reduce(self, completed):
+                # A bare float score has no details, so this raises TypeError.
+                return sum(s.details["edits"] for s in completed)
+
+        caplog.set_level(logging.WARNING, logger="metric_library.core.evaluation")
+        name = _register(monkeypatch, SequenceMetric)
+        client_factory, client = _sequence_client([0.1, ValueError("bad"), 0.9])
+
+        result = MetricRegistry.compute_metric(
+            name,
+            _texts(["a", "b", "c"]),
+            [],
+            configuration=EvaluationConfiguration(aggregation_method=NeedsEdits()),
+            client_factory=client_factory,
+        )
+
+        assert client.next_outcome.call_count == 3
+        assert result.status is EvaluationStatus.FAILED
+        assert result.score is None
+        assert result.aggregate.method == "needs_edits"
+        assert result.aggregate.error == "'NoneType' object is not subscriptable"
+        assert result.aggregate.error_category == "exception:TypeError"
+        assert [s.status for s in result.samples] == [
+            SampleStatus.COMPLETED,
+            SampleStatus.FAILED,
+            SampleStatus.COMPLETED,
+        ]
+        assert (result.aggregate.succeeded_count, result.aggregate.failed_count) == (
+            2,
+            1,
+        )
+        assert result.aggregate.coverage == pytest.approx(2 / 3)
+        assert result.aggregate.denominator == 2
+        # The kept samples give a score with another aggregator, without calls.
+        assert aggregate(result.samples, TopScore()).score == 0.9
+        assert client.next_outcome.call_count == 3
+        # The log names the category, not the message.
+        assert (
+            f"{name}: the aggregation failed with exception:TypeError; "
+            "its 3 sample results are kept"
+        ) in caplog.text
+        # The line that counts the samples comes after the aggregation, so it
+        # says that the metric failed rather than that it has a score.
+        assert caplog.records[-1].getMessage() == (
+            f"{name}: 2 of 3 samples completed, 1 failed (exception:ValueError 1), "
+            "0 skipped; the metric failed"
+        )
+        assert "the score comes from the completed samples" not in caplog.text
+
+    @pytest.mark.parametrize(
+        "configuration",
+        [
+            pytest.param(
+                EvaluationConfiguration(
+                    aggregation_method="weighted_mean", weights=(10.0, 10.0)
+                ),
+                id="weighted_mean",
+            ),
+            pytest.param(
+                EvaluationConfiguration(
+                    aggregation_method=PriorityWeights((10.0, 10.0))
+                ),
+                id="renamed-subclass",
+            ),
+        ],
+    )
+    def test_batch_compute_returns_the_result_of_a_failed_aggregation(
+        self, monkeypatch, configuration
+    ):
+        name = _register(monkeypatch, SequenceMetric)
+        client_factory, _ = _sequence_client([1e308, 1e308])
+
+        results = MetricRegistry.batch_compute(
+            [name],
+            _texts(["a", "b"]),
+            [],
+            configuration=configuration,
+            client_factory=client_factory,
+        )
+
+        result = results[name]
+        assert isinstance(result, MetricEvaluationResult)
+        assert result.status is EvaluationStatus.FAILED
+        assert result.aggregate.error == "weighted aggregation must remain finite"
+        assert result.aggregate.error_category == "exception:ValueError"
+        # A failed weighted aggregation reports the weight of its completed samples.
+        assert result.aggregate.denominator == 20.0
+
+    def test_a_custom_aggregator_needs_the_whole_matcher(self):
+        configuration = EvaluationConfiguration(
+            aggregation_method=TopScore(), matcher=LabelSet()
+        )
+
+        with pytest.raises(
+            ValueError,
+            match="the labels and list matchers require the prf aggregation method",
+        ):
+            MetricRegistry.compute_metric(
+                "Accuracy",
+                _texts(["a", "b"]),
+                _texts(["a", "c"]),
+                configuration=configuration,
+                client_factory=_no_client(),
+            )
+
+    def test_listing_shows_the_name_of_an_instance_default(self, monkeypatch):
+        names = [
+            _register(monkeypatch, metric_class)
+            for metric_class in (
+                QuantileByDefaultMetric,
+                TopScoreByDefaultMetric,
+                MedianByDefaultMetric,
+                SequenceMetric,
+            )
+        ]
+
+        listed = {
+            entry["name"]: entry["default_aggregation_method"]
+            for entry in MetricRegistry.list_metrics(names)
+        }
+
+        assert listed == {
+            "QuantileByDefaultMetric": "quantile",
+            "TopScoreByDefaultMetric": "top_score",
+            "MedianByDefaultMetric": "median",
+            "SequenceMetric": "numeric_mean",
+        }
+        json.dumps(MetricRegistry.list_metrics(names))
+
+
 class TestSampleOutputUnwrapping:
     """The engine stores a ``SampleOutput`` as the sample score plus details.
 
@@ -2777,7 +3176,7 @@ class TestContinueOnSampleError:
         ]
 
     @pytest.mark.parametrize(
-        ("error", "transient"),
+        ("error", "scored_again"),
         [
             pytest.param(
                 lambda: _client_error("ValidationException"), False, id="validation"
@@ -2826,20 +3225,20 @@ class TestContinueOnSampleError:
             pytest.param(
                 lambda: _client_error("ThrottlingException"), True, id="throttled"
             ),
+            # Retried in the first pass, but not scored again at the end.
             pytest.param(
                 lambda: ReadTimeoutError(endpoint_url=_TEST_ENDPOINT),
-                True,
+                False,
                 id="read-timeout",
             ),
         ],
     )
     def test_an_error_of_one_sample_does_not_stop_the_metric(
-        self, monkeypatch, error, transient
+        self, monkeypatch, error, scored_again
     ):
         outcomes = [0.5] * 3 + [error()] + [0.5] * 16
-        # The second pass scores a sample that failed with a transient error
-        # once more; it fails again.
-        again = [error()] if transient else []
+        # The second pass scores a throttled sample once more; it fails again.
+        again = [error()] if scored_again else []
 
         result, scored = self._run(monkeypatch, outcomes, again)
 
@@ -3201,6 +3600,43 @@ class TestScoreAgain:
             *[SampleStatus.COMPLETED] * 3,
         ]
 
+    @pytest.mark.parametrize(
+        "timeout",
+        [
+            pytest.param(
+                lambda: ReadTimeoutError(endpoint_url=_TEST_ENDPOINT),
+                id="transport-ReadTimeoutError",
+            ),
+            pytest.param(
+                lambda: _client_error("ModelTimeoutException"),
+                id="bedrock-ModelTimeoutException",
+            ),
+        ],
+    )
+    def test_a_sample_that_timed_out_is_not_scored_again(
+        self, monkeypatch, timeout, caplog
+    ):
+        # Record 1 timed out and record 3 was throttled. The pass scores
+        # record 3 only: one sample at a time does not shorten a reply, and a
+        # timed-out sample that failed again would end the pass before the
+        # throttled samples behind it.
+        caplog.set_level(logging.WARNING, logger="metric_library.core.evaluation")
+        outcomes = [timeout(), 0.5, self.THROTTLED, 0.5]
+
+        result, scored = self._run(monkeypatch, outcomes, again=[0.5])
+
+        assert scored == 5
+        assert [sample.status for sample in result.samples] == [
+            SampleStatus.FAILED,
+            *[SampleStatus.COMPLETED] * 3,
+        ]
+        assert result.partial_score == 0.5
+        assert self._messages(caplog)[2:4] == [
+            "SequenceMetric: scoring again, one at a time, 1 sample that failed "
+            "with a transient error",
+            "SequenceMetric: 1 of 1 samples completed when scored again",
+        ]
+
     def test_stop_mode_scores_no_sample_again(self, monkeypatch):
         outcomes = [0.5, self.THROTTLED, 0.5, 0.5]
 
@@ -3393,6 +3829,41 @@ class TestScoreAndPartialScore:
         assert result.score == score
         assert result.partial_score == partial_score
         assert result.aggregate.score == aggregate_score
+        # A numeric aggregator has no values with any status.
+        assert result.values is None and result.partial_values is None
+
+    @pytest.mark.parametrize(
+        ("outcomes", "status"),
+        [
+            pytest.param([1.0, 1.0], EvaluationStatus.COMPLETED, id="completed"),
+            pytest.param([1.0, TERMINAL], EvaluationStatus.PARTIAL, id="partial"),
+        ],
+    )
+    def test_prf_values_follow_the_rule_of_the_scores(
+        self, monkeypatch, outcomes, status
+    ):
+        _register(monkeypatch, SequenceMetric)
+        client_factory, _ = _sequence_client(outcomes)
+
+        result = MetricRegistry.compute_metric(
+            "SequenceMetric",
+            _texts(["a", "b"]),
+            _texts(["a", "b"]),
+            configuration=EvaluationConfiguration(
+                aggregation_method="prf", matcher=LabelSet()
+            ),
+            client_factory=client_factory,
+        )
+
+        assert result.status is status
+        completed = status is EvaluationStatus.COMPLETED
+        # values is set only for a COMPLETED result and partial_values only
+        # for a PARTIAL one, as score and partial_score are; the set one is
+        # the aggregate's values object, so a reader never takes the
+        # precision and recall of some samples for those of every sample.
+        assert result.values == (result.aggregate.values if completed else None)
+        assert result.partial_values == (None if completed else result.aggregate.values)
+        assert result.aggregate.values["precision"] == 1.0
 
     def test_a_partial_prf_result_gives_its_f1_like_a_completed_one(self, monkeypatch):
         _register(monkeypatch, SequenceMetric)

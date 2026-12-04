@@ -15,11 +15,16 @@ import metric_library.metrics  # noqa: F401 - registers built-in metrics
 from metric_library.core.aggregation import (
     AggregationResult,
     AggregationSpec,
+    Aggregator,
     EvaluationStatus,
     Matches,
+    Median,
+    NumericMean,
+    Quantile,
     SampleOutput,
     SampleResult,
     SampleStatus,
+    WeightedMean,
     aggregate,
     median,
     numeric_mean,
@@ -633,7 +638,7 @@ class TestAggregationResultContracts:
     """Reject aggregate states the public aggregator can never produce."""
 
     @staticmethod
-    def _failed_aggregate(succeeded_count, failed_count, skipped_count):
+    def _failed_aggregate(succeeded_count, failed_count, skipped_count, **error):
         return AggregationResult(
             method="numeric_mean",
             status=EvaluationStatus.FAILED,
@@ -644,6 +649,7 @@ class TestAggregationResultContracts:
             skipped_count=skipped_count,
             denominator=succeeded_count,
             coverage=succeeded_count / (succeeded_count + failed_count + skipped_count),
+            **error,
         )
 
     @pytest.mark.parametrize(
@@ -660,6 +666,44 @@ class TestAggregationResultContracts:
         # Completed samples give a score, in both on_sample_error modes.
         with pytest.raises(ValueError, match="requires no completed sample"):
             self._failed_aggregate(succeeded_count, failed_count, skipped_count)
+
+    def test_a_failed_aggregation_with_an_error_keeps_its_completed_samples(self):
+        result = self._failed_aggregate(
+            2, 1, 0, error="'edits'", error_category="exception:KeyError"
+        )
+
+        assert result.status is EvaluationStatus.FAILED
+        assert result.score is None
+        _assert_counts(result, total=3, succeeded=2, failed=1, skipped=0)
+        assert result.coverage == pytest.approx(2 / 3)
+
+    @pytest.mark.parametrize(
+        ("changes", "message"),
+        [
+            pytest.param(
+                {"error": "", "error_category": "exception:KeyError"},
+                "error must be a non-empty string",
+                id="blank-error",
+            ),
+            pytest.param(
+                {"error": "'edits'", "error_category": " "},
+                "error_category must be a non-empty string",
+                id="blank-category",
+            ),
+            pytest.param(
+                {"error_category": "exception:KeyError"},
+                "an error category requires an error",
+                id="category-without-error",
+            ),
+        ],
+    )
+    def test_the_error_of_an_aggregation_is_checked(self, changes, message):
+        with pytest.raises(ValueError, match=message):
+            dataclasses.replace(self._failed_aggregate(0, 1, 0), **changes)
+
+    def test_only_a_failed_aggregation_can_contain_an_error(self):
+        with pytest.raises(ValueError, match="only a failed aggregation"):
+            dataclasses.replace(_completed_aggregate(0.5), error="'edits'")
 
     def test_failed_status_accepts_several_failed_and_skipped_samples(self):
         result = AggregationResult(
@@ -1139,6 +1183,404 @@ class TestMedianAndQuantile:
             3,
         )
         assert (top.status, top.score) == (EvaluationStatus.PARTIAL, 0.9)
+
+
+class MeanOfSquares(Aggregator):
+    """The mean of the squared completed scores; records the samples of each call."""
+
+    name = "mean_of_squares"
+
+    def __init__(self):
+        self.calls = []
+
+    def reduce(self, completed):
+        self.calls.append(completed)
+        return sum(sample.score**2 for sample in completed) / len(completed)
+
+
+@dataclasses.dataclass(frozen=True)
+class ShareAtLeast(Aggregator):
+    """The share of the completed scores of ``threshold`` or more."""
+
+    threshold: float
+    name = "share_at_least"
+
+    def reduce(self, completed):
+        return sum(s.score >= self.threshold for s in completed) / len(completed)
+
+
+class Returns(Aggregator):
+    """Returns ``value`` from ``reduce``, whatever it is."""
+
+    name = "returns"
+
+    def __init__(self, value):
+        self.value = value
+
+    def reduce(self, completed):
+        return self.value
+
+
+class TestCustomAggregator:
+    """A custom Aggregator reduces the completed samples; aggregation counts the rest."""
+
+    def test_reduces_the_completed_samples_in_input_order(self):
+        results = (
+            _completed(0, 0.5),
+            _failed(1),
+            _completed(2, 1.0),
+            _skipped(3),
+        )
+        aggregator = MeanOfSquares()
+        spec = AggregationSpec(method="mean_of_squares", aggregator=aggregator)
+
+        result = aggregate(results, spec)
+
+        assert aggregator.calls == [(results[0], results[2])]
+        assert result.method == "mean_of_squares"
+        assert result.spec.aggregator is aggregator
+        assert result.status is EvaluationStatus.PARTIAL
+        assert result.score == pytest.approx(0.625)
+        assert result.denominator == 2
+        assert result.coverage == 0.5
+        assert result.values is None
+        _assert_counts(result, total=4, succeeded=2, failed=1, skipped=1)
+
+    def test_every_completed_sample_gives_a_completed_aggregate(self):
+        result = aggregate((_completed(0, 0.2), _completed(1, 0.4)), MeanOfSquares())
+
+        assert result.status is EvaluationStatus.COMPLETED
+        assert result.score == pytest.approx(0.1)
+        assert result.coverage == 1.0
+
+    def test_reduce_is_not_called_when_no_sample_completed(self):
+        aggregator = MeanOfSquares()
+
+        result = aggregate((_failed(0), _skipped(1)), aggregator)
+
+        assert aggregator.calls == []
+        assert result.status is EvaluationStatus.FAILED
+        assert result.score is None
+        assert result.denominator == 0
+
+    def test_an_aggregator_is_its_spec(self):
+        results = (_completed(0, 0.1), _completed(1, 0.9), _completed(2, 0.6))
+        aggregator = ShareAtLeast(0.5)
+
+        result = aggregate(results, aggregator)
+
+        assert result == aggregate(
+            results, AggregationSpec(method="share_at_least", aggregator=aggregator)
+        )
+        assert result.score == pytest.approx(2 / 3)
+        # A frozen dataclass compares by its parameters.
+        assert result == aggregate(results, ShareAtLeast(0.5))
+        assert result != aggregate(results, ShareAtLeast(0.7))
+
+    @pytest.mark.parametrize(
+        ("value", "error", "message"),
+        [
+            (float("nan"), ValueError, "must return a finite score, got nan"),
+            (float("inf"), ValueError, "must return a finite score, got inf"),
+            (10**400, ValueError, "must return a finite score"),
+            ("0.5", TypeError, "must return a real number, got '0.5'"),
+            (True, TypeError, "must return a real number, got True"),
+            (None, TypeError, "must return a real number, got None"),
+        ],
+    )
+    def test_reduce_must_return_a_finite_real(self, value, error, message):
+        with pytest.raises(error, match=f"aggregator 'returns' {message}"):
+            aggregate((_completed(0, 0.5),), Returns(value))
+
+    def test_a_real_number_is_stored_as_a_float(self):
+        result = aggregate((_completed(0, 0.5),), Returns(Fraction(1, 4)))
+
+        assert result.score == 0.25
+        assert isinstance(result.score, float)
+
+    def test_an_error_in_reduce_reaches_the_caller(self):
+        class Broken(Aggregator):
+            name = "broken"
+
+            def reduce(self, completed):
+                raise ZeroDivisionError("division by zero")
+
+        with pytest.raises(ZeroDivisionError, match="division by zero"):
+            aggregate((_completed(0, 0.5),), Broken())
+
+    def test_a_subclass_without_reduce_cannot_be_created(self):
+        class NoReduce(Aggregator):
+            name = "no_reduce"
+
+        with pytest.raises(TypeError, match="Can't instantiate abstract class"):
+            NoReduce()
+
+    def test_a_custom_name_without_its_aggregator_is_unknown(self):
+        with pytest.raises(ValueError, match="unknown aggregation method"):
+            AggregationSpec(method="mean_of_squares")
+
+    @pytest.mark.parametrize(
+        ("kwargs", "error", "message"),
+        [
+            pytest.param(
+                {"method": "mean_of_squares", "aggregator": MeanOfSquares},
+                TypeError,
+                r"not the class MeanOfSquares; use MeanOfSquares\(\)",
+                id="class-not-instance",
+            ),
+            pytest.param(
+                {"method": "x", "aggregator": len},
+                TypeError,
+                "aggregator must be an Aggregator",
+                id="not-an-aggregator",
+            ),
+            pytest.param(
+                {"method": "median", "aggregator": MeanOfSquares()},
+                ValueError,
+                "method must be the aggregator name 'mean_of_squares', got 'median'",
+                id="method-is-not-the-name",
+            ),
+            pytest.param(
+                {
+                    "method": "mean_of_squares",
+                    "aggregator": MeanOfSquares(),
+                    "quantile": 0.5,
+                },
+                ValueError,
+                "mean_of_squares does not accept aggregation parameters",
+                id="parameters",
+            ),
+        ],
+    )
+    def test_spec_rejects_a_wrong_aggregator(self, kwargs, error, message):
+        with pytest.raises(error, match=message):
+            AggregationSpec(**kwargs)
+
+    def test_aggregate_refuses_a_class_as_the_spec_does(self):
+        with pytest.raises(
+            TypeError, match=r"not the class MeanOfSquares; use MeanOfSquares\(\)"
+        ):
+            aggregate((_completed(0, 0.5),), MeanOfSquares)
+
+    @pytest.mark.parametrize(
+        ("name", "error", "message"),
+        [
+            (None, TypeError, "NamedAs must set name to a string"),
+            ("", ValueError, "must have lowercase letters, digits and underscores"),
+            ("Pooled", ValueError, "must have lowercase letters"),
+            ("pooled-wer", ValueError, "must have lowercase letters"),
+            ("pooled wer", ValueError, "must have lowercase letters"),
+            ("1st", ValueError, "must have lowercase letters"),
+            ("median", ValueError, "'median' is a built-in aggregator"),
+            ("prf", ValueError, "'prf' is a built-in aggregator"),
+        ],
+    )
+    def test_aggregator_names_follow_the_built_in_style(self, name, error, message):
+        class NamedAs(Aggregator):
+            def reduce(self, completed):
+                return 0.0
+
+        if name is not None:
+            NamedAs.name = name
+
+        with pytest.raises(error, match=message):
+            aggregate((_completed(0, 0.5),), NamedAs())
+
+
+# Completed, failed, completed, completed, skipped: the completed scores are
+# 0.9, 0.1 and 0.5 at ordinals 0, 2 and 3.
+MIXED_RESULTS = (
+    _completed(0, 0.9),
+    _failed(1),
+    _completed(2, 0.1),
+    _completed(3, 0.5),
+    _skipped(4),
+)
+FIVE_WEIGHTS = (1.0, 2.0, 3.0, 4.0, 5.0)
+
+
+class TestBuiltInAggregatorClasses:
+    """The four numeric built-ins are Aggregator subclasses, like a custom one."""
+
+    def test_the_classes_carry_the_built_in_names(self):
+        classes = (NumericMean, WeightedMean, Median, Quantile)
+
+        assert [c.name for c in classes] == [
+            "numeric_mean",
+            "weighted_mean",
+            "median",
+            "quantile",
+        ]
+        assert all(issubclass(c, Aggregator) for c in classes)
+
+    @pytest.mark.parametrize(
+        ("aggregator", "function_result", "spec"),
+        [
+            pytest.param(
+                NumericMean(),
+                numeric_mean(MIXED_RESULTS),
+                AggregationSpec(),
+                id="numeric_mean",
+            ),
+            pytest.param(
+                WeightedMean(FIVE_WEIGHTS),
+                weighted_mean(MIXED_RESULTS, FIVE_WEIGHTS),
+                AggregationSpec(method="weighted_mean", weights=FIVE_WEIGHTS),
+                id="weighted_mean",
+            ),
+            pytest.param(
+                Median(),
+                median(MIXED_RESULTS),
+                AggregationSpec(method="median"),
+                id="median",
+            ),
+            pytest.param(
+                Quantile(0.25),
+                quantile(MIXED_RESULTS, 0.25),
+                AggregationSpec(method="quantile", quantile=0.25),
+                id="quantile",
+            ),
+        ],
+    )
+    def test_a_class_gives_the_result_of_its_function_and_spec(
+        self, aggregator, function_result, spec
+    ):
+        result = aggregate(MIXED_RESULTS, aggregator)
+
+        assert result == function_result
+        assert result == aggregate(MIXED_RESULTS, spec)
+        assert result.method == aggregator.name
+        assert result.status is EvaluationStatus.PARTIAL
+        # The spec holds a built-in as its method and parameters.
+        assert result.spec == spec
+        assert result.spec.aggregator is None
+
+    def test_the_scores_of_the_classes(self):
+        scores = {
+            name: aggregate(MIXED_RESULTS, aggregator).score
+            for name, aggregator in (
+                ("numeric_mean", NumericMean()),
+                ("weighted_mean", WeightedMean(FIVE_WEIGHTS)),
+                ("median", Median()),
+                ("quantile", Quantile(0.25)),
+            )
+        }
+
+        assert scores == pytest.approx(
+            {
+                "numeric_mean": 0.5,
+                # (0.9 * 1 + 0.1 * 3 + 0.5 * 4) / (1 + 3 + 4)
+                "weighted_mean": 3.2 / 8,
+                "median": 0.5,
+                # Sorted 0.1, 0.5, 0.9: position 0.5, halfway from 0.1 to 0.5.
+                "quantile": 0.3,
+            }
+        )
+
+    def test_weighted_mean_reports_the_weight_sum_of_the_completed_samples(self):
+        result = aggregate(MIXED_RESULTS, WeightedMean(FIVE_WEIGHTS))
+
+        assert result.denominator == 8.0
+        assert isinstance(result.denominator, float)
+
+    def test_a_built_in_instance_in_a_spec_becomes_its_method_and_parameters(self):
+        spec = AggregationSpec(method="weighted_mean", aggregator=WeightedMean((1, 2)))
+
+        assert spec == AggregationSpec(method="weighted_mean", weights=(1.0, 2.0))
+        assert spec.aggregator is None
+        assert all(isinstance(weight, float) for weight in spec.weights)
+        assert AggregationSpec(
+            method="quantile", aggregator=Quantile(0.25)
+        ) == AggregationSpec(method="quantile", quantile=0.25)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "message"),
+        [
+            pytest.param(
+                {"method": "quantile", "quantile": 0.5, "aggregator": Quantile(0.25)},
+                "set the parameters of quantile on the aggregator or on the spec, "
+                "not both",
+                id="parameters-twice",
+            ),
+            pytest.param(
+                {"method": "median", "aggregator": Quantile(0.5)},
+                "method must be the aggregator name 'quantile', got 'median'",
+                id="method-of-another-aggregator",
+            ),
+            pytest.param(
+                {"aggregator": Quantile(0.5)},
+                "method must be the aggregator name 'quantile', got 'numeric_mean'",
+                id="method-left-out",
+            ),
+        ],
+    )
+    def test_spec_rejects_a_conflicting_built_in_instance(self, kwargs, message):
+        with pytest.raises(ValueError, match=message):
+            AggregationSpec(**kwargs)
+
+    @pytest.mark.parametrize(
+        ("build", "error", "message"),
+        [
+            (lambda: Quantile(1.5), ValueError, "quantile must be between 0.0 and 1.0"),
+            (lambda: Quantile("0.5"), TypeError, "quantile must be a real number"),
+            (lambda: WeightedMean([1.0]), TypeError, "weights must be a tuple"),
+            (
+                lambda: WeightedMean((1.0, 0.0)),
+                ValueError,
+                "weights must be strictly positive",
+            ),
+            (
+                lambda: WeightedMean((math.inf,)),
+                ValueError,
+                "weights must be finite",
+            ),
+        ],
+    )
+    def test_a_class_checks_its_own_parameters(self, build, error, message):
+        with pytest.raises(error, match=message):
+            build()
+
+    def test_weights_must_cover_every_sample(self):
+        with pytest.raises(ValueError, match="weights must align one-for-one"):
+            aggregate(MIXED_RESULTS, WeightedMean((1.0, 2.0)))
+
+    def test_instances_compare_and_hash_by_their_parameters(self):
+        assert Quantile(0.5) == Quantile(0.5)
+        assert Quantile(0.5) != Quantile(0.6)
+        assert len({Quantile(0.5), Quantile(0.5), Median(), Median()}) == 2
+        assert NumericMean() != Median()
+
+    def test_a_subclass_of_a_built_in_needs_its_own_name(self):
+        class SameName(Median):
+            pass
+
+        class LowerMedian(Median):
+            name = "lower_median"
+
+        with pytest.raises(ValueError, match="'median' is a built-in aggregator"):
+            aggregate(MIXED_RESULTS, SameName())
+
+        # With its own name, a subclass is a custom aggregator that reuses the
+        # built-in reduce.
+        result = aggregate(MIXED_RESULTS, LowerMedian())
+        assert result.method == "lower_median"
+        assert result.score == median(MIXED_RESULTS).score
+        assert result.spec.aggregator == LowerMedian()
+
+    def test_a_renamed_subclass_of_weighted_mean_keeps_its_weights(self):
+        class PriorityWeights(WeightedMean):
+            name = "priority_weights"
+
+        result = aggregate(MIXED_RESULTS, PriorityWeights(FIVE_WEIGHTS))
+
+        built_in = weighted_mean(MIXED_RESULTS, FIVE_WEIGHTS)
+        assert result.method == "priority_weights"
+        assert result.score == built_in.score
+        # The denominator is the weight sum of the completed samples, not 3.
+        assert result.denominator == built_in.denominator == 8.0
+        # The weights must cover every sample, as those of weighted_mean do.
+        with pytest.raises(ValueError, match="weights must align one-for-one"):
+            aggregate(MIXED_RESULTS, PriorityWeights((1.0, 2.0)))
 
 
 class TestPrfAggregators:

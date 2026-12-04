@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import math
+import re
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import Enum
 from numbers import Real
-from typing import Any, Literal, Sequence, TypeAlias
+from typing import Any, ClassVar, Literal, Sequence, TypeAlias
 
 from munkres import Munkres, make_cost_matrix
 
@@ -46,7 +48,8 @@ class EvaluationStatus(str, Enum):
     An aggregate is COMPLETED when every sample completed. It is
     PARTIAL when some samples completed and others failed or were
     skipped; its score comes from the completed samples only. It is FAILED,
-    without a score, when no sample completed.
+    without a score, when no sample completed, and when the aggregation of
+    the scored samples failed: then its ``error`` says why.
     """
 
     COMPLETED = "completed"
@@ -183,26 +186,158 @@ class SampleResult:
             raise ValueError("skipped samples cannot contain an error")
 
 
+# A custom aggregator's name reads like a built-in one: lowercase letters,
+# digits and underscores, starting with a letter.
+_AGGREGATOR_NAME = re.compile(r"[a-z][a-z0-9_]*")
+
+
+class Aggregator(ABC):
+    """Base class of a numeric aggregator: the final score of a metric's samples.
+
+    The built-in ``NumericMean``, ``WeightedMean``, ``Median`` and
+    ``Quantile`` subclass it, and so does a custom aggregator. A subclass sets
+    ``name`` and implements ``reduce``. Aggregation counts the sample statuses
+    and calls ``reduce`` with the completed samples, in input order, only when
+    at least one sample completed. The result is PARTIAL when some samples did
+    not complete, and FAILED, without a call to ``reduce``, when none did.
+
+    ``name`` has lowercase letters, digits and underscores and starts with a
+    letter; the result reports it as its ``method``. Only the built-in classes
+    use the built-in names. One instance can serve many evaluations, so
+    ``reduce`` keeps no state between calls.
+    """
+
+    name: ClassVar[str]
+
+    @abstractmethod
+    def reduce(self, completed: tuple[SampleResult, ...]) -> float:
+        """Return the final score of the completed samples, a finite real."""
+
+    def _denominator(self, completed: tuple[SampleResult, ...]) -> int | float:
+        """What the score stands for: the number of completed samples.
+
+        ``WeightedMean`` reports their weight sum instead.
+        """
+        return len(completed)
+
+
+@dataclass(frozen=True)
+class NumericMean(Aggregator):
+    """The arithmetic mean of the completed scores."""
+
+    name = "numeric_mean"
+
+    def reduce(self, completed: tuple[SampleResult, ...]) -> float:
+        scores = tuple(sample.score for sample in completed)
+        return sum(scores) / len(scores)
+
+
+@dataclass(frozen=True)
+class WeightedMean(Aggregator):
+    """The mean of the completed scores, each weighted by the weight of its sample.
+
+    ``weights`` holds one strictly positive weight per sample, all samples
+    included, in input order: a completed sample reads the weight at its
+    ordinal. The denominator is the weight sum of the completed samples.
+    """
+
+    weights: tuple[float, ...]
+    name = "weighted_mean"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "weights", _validate_weights(self.weights))
+
+    def reduce(self, completed: tuple[SampleResult, ...]) -> float:
+        denominator = self._denominator(completed)
+        numerator = sum(
+            sample.score * self.weights[sample.ordinal] for sample in completed
+        )
+        if not math.isfinite(denominator) or not math.isfinite(numerator):
+            raise ValueError("weighted aggregation must remain finite")
+        return numerator / denominator
+
+    def _denominator(self, completed: tuple[SampleResult, ...]) -> float:
+        return sum(self.weights[sample.ordinal] for sample in completed)
+
+
+@dataclass(frozen=True)
+class Median(Aggregator):
+    """The median of the completed scores.
+
+    With an even count, it is the mean of the two middle scores.
+    """
+
+    name = "median"
+
+    def reduce(self, completed: tuple[SampleResult, ...]) -> float:
+        ordered = sorted(sample.score for sample in completed)
+        midpoint = len(ordered) // 2
+        if len(ordered) % 2:
+            return ordered[midpoint]
+        return (ordered[midpoint - 1] + ordered[midpoint]) / 2
+
+
+@dataclass(frozen=True)
+class Quantile(Aggregator):
+    """The ``quantile`` of the completed scores, from 0 to 1.
+
+    The quantile interpolates linearly between the sorted scores, inclusive of
+    both ends (type 7): 0 is the lowest score and 1 the highest.
+    """
+
+    quantile: float
+    name = "quantile"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "quantile", _validate_unit_parameter(self.quantile, "quantile")
+        )
+
+    def reduce(self, completed: tuple[SampleResult, ...]) -> float:
+        ordered = sorted(sample.score for sample in completed)
+        position = (len(ordered) - 1) * self.quantile
+        lower = math.floor(position)
+        upper = math.ceil(position)
+        fraction = position - lower
+        return ordered[lower] + fraction * (ordered[upper] - ordered[lower])
+
+
+# The class of each built-in numeric aggregator, by name. ``prf`` reads the
+# matches of the items instead, on its own path.
+_BUILT_IN_AGGREGATORS: dict[str, type[Aggregator]] = {
+    aggregator.name: aggregator
+    for aggregator in (NumericMean, WeightedMean, Median, Quantile)
+}
+
+
 @dataclass(frozen=True)
 class AggregationSpec:
-    """Closed configuration for the supported numeric aggregators."""
+    """Configuration of one aggregation.
 
-    method: AggregationMethod = "numeric_mean"
+    A built-in aggregator is a ``method`` and its parameters, or an instance
+    of its class with ``method`` set to its name, such as
+    ``method="quantile", aggregator=Quantile(0.9)``, which the spec holds as
+    that method and its parameters. A custom one is an ``aggregator`` with
+    ``method`` set to its name and no parameters. Aggregation scores both
+    kinds with the ``reduce`` of their ``Aggregator``.
+    """
+
+    method: AggregationMethod | str = "numeric_mean"
     weights: tuple[float, ...] | None = None
     quantile: float | None = None
     thresholds: tuple[float, ...] | None = None
+    aggregator: Aggregator | None = None
 
     def __post_init__(self) -> None:
+        if self.aggregator is not None and not self._unpack_built_in():
+            self._validate_custom()
+            return
         if self.method not in _METHODS:
             raise ValueError(f"unknown aggregation method: {self.method!r}")
 
         normalized_weights = None
         if self.weights is not None:
-            if not isinstance(self.weights, tuple):
-                raise TypeError("weights must be a tuple")
-            normalized_weights = tuple(
-                _validate_weight(weight) for weight in self.weights
-            )
+            normalized_weights = _validate_weights(self.weights)
             object.__setattr__(self, "weights", normalized_weights)
 
         if self.quantile is not None:
@@ -247,25 +382,112 @@ class AggregationSpec:
         ):
             raise ValueError(f"{self.method} does not accept aggregation parameters")
 
+    def _unpack_built_in(self) -> bool:
+        """Hold a built-in aggregator as its method and parameters.
+
+        A spec of ``aggregator=Quantile(0.25)`` becomes the spec of
+        ``method="quantile", quantile=0.25``, so the two compare equal. Returns
+        False, and changes nothing, for any other aggregator.
+        """
+        aggregator = self.aggregator
+        name = getattr(aggregator, "name", None)
+        if not isinstance(name, str):
+            return False
+        built_in = _BUILT_IN_AGGREGATORS.get(name)
+        if built_in is None or type(aggregator) is not built_in:
+            return False
+        if self.method != name:
+            raise ValueError(
+                f"method must be the aggregator name {name!r}, got {self.method!r}"
+            )
+        if (
+            self.weights is not None
+            or self.quantile is not None
+            or self.thresholds is not None
+        ):
+            raise ValueError(
+                f"set the parameters of {name} on the aggregator or on the spec, "
+                "not both"
+            )
+        for parameter in fields(aggregator):
+            object.__setattr__(
+                self, parameter.name, getattr(aggregator, parameter.name)
+            )
+        object.__setattr__(self, "aggregator", None)
+        return True
+
+    def _numeric_aggregator(self) -> Aggregator:
+        """The aggregator that scores the spec: the custom one, or the built-in one."""
+        if self.aggregator is not None:
+            return self.aggregator
+        built_in = _BUILT_IN_AGGREGATORS[self.method]
+        return built_in(
+            **{
+                parameter.name: getattr(self, parameter.name)
+                for parameter in fields(built_in)
+            }
+        )
+
+    def _validate_custom(self) -> None:
+        """Check a custom aggregator, its name as the method and no parameters."""
+        aggregator = self.aggregator
+        if isinstance(aggregator, type) and issubclass(aggregator, Aggregator):
+            raise TypeError(
+                "aggregator must be an Aggregator instance, not the class "
+                f"{aggregator.__name__}; use {aggregator.__name__}()"
+            )
+        if not isinstance(aggregator, Aggregator):
+            raise TypeError(f"aggregator must be an Aggregator, got {aggregator!r}")
+        name = _aggregator_name(aggregator)
+        if self.method != name:
+            raise ValueError(
+                f"method must be the aggregator name {name!r}, got {self.method!r}"
+            )
+        if (
+            self.weights is not None
+            or self.quantile is not None
+            or self.thresholds is not None
+        ):
+            raise ValueError(f"{name} does not accept aggregation parameters")
+
+    def _sample_weights(self) -> tuple[float, ...] | None:
+        """The weights of ``weighted_mean``, or of a subclass of ``WeightedMean``.
+
+        A subclass with a name of its own is a custom aggregator, so its
+        weights are on the aggregator. None for any other aggregator.
+        """
+        if isinstance(self.aggregator, WeightedMean):
+            return self.aggregator.weights
+        return self.weights
+
     def validate_for(self, total_count: int) -> None:
         """Validate parameters that depend on the complete sample count."""
         if isinstance(total_count, bool) or not isinstance(total_count, int):
             raise TypeError("total_count must be an integer")
         if total_count <= 0:
             raise ValueError("at least one sample is required")
-        if self.method != "weighted_mean":
+        weights = self._sample_weights()
+        if weights is None:
             return
-        if len(self.weights) != total_count:
+        if len(weights) != total_count:
             raise ValueError("weights must align one-for-one with all samples")
-        if not math.isfinite(sum(self.weights)):
+        if not math.isfinite(sum(weights)):
             raise ValueError("weight sum must be finite")
 
 
 @dataclass(frozen=True)
 class AggregationResult:
-    """Numeric aggregate with explicit accounting and coverage."""
+    """Numeric aggregate with explicit accounting and coverage.
 
-    method: AggregationMethod
+    ``method`` is the name of the built-in aggregator, or of the custom
+    ``Aggregator`` in ``spec.aggregator``. ``error`` and ``error_category``
+    say why the aggregation of the scored samples failed, as for a failed
+    sample: the message, and its kind without the message, such as
+    ``exception:KeyError``. Such an aggregate is FAILED, and its counts and
+    coverage still describe the samples, completed ones included.
+    """
+
+    method: AggregationMethod | str
     status: EvaluationStatus
     score: float | None
     total_count: int
@@ -276,6 +498,8 @@ class AggregationResult:
     coverage: float
     spec: AggregationSpec = field(default_factory=AggregationSpec)
     values: dict | None = None
+    error: str | None = None
+    error_category: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.spec, AggregationSpec):
@@ -284,6 +508,14 @@ class AggregationResult:
             raise ValueError("method must match spec.method")
         if not isinstance(self.status, EvaluationStatus):
             raise TypeError("status must be an EvaluationStatus")
+        for name in ("error", "error_category"):
+            value = getattr(self, name)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"{name} must be a non-empty string")
+        if self.error_category is not None and self.error is None:
+            raise ValueError("an error category requires an error")
+        if self.error is not None and self.status is not EvaluationStatus.FAILED:
+            raise ValueError("only a failed aggregation can contain an error")
 
         counts = (
             self.total_count,
@@ -346,11 +578,14 @@ class AggregationResult:
                 raise ValueError(
                     "partial aggregation requires a sample that did not complete"
                 )
-        elif self.succeeded_count:
-            raise ValueError("failed aggregation requires no completed sample")
+        elif self.succeeded_count and self.error is None:
+            raise ValueError(
+                "failed aggregation requires no completed sample, or an error"
+            )
 
     def _validate_denominator(self) -> None:
-        if self.method == "weighted_mean":
+        # A weighted mean, also under a custom name, reports its weight sum.
+        if self.spec._sample_weights() is not None:
             if isinstance(self.denominator, bool) or not isinstance(
                 self.denominator, Real
             ):
@@ -413,13 +648,20 @@ def prf(
 
 def aggregate(
     results: Sequence[SampleResult],
-    spec: AggregationSpec,
+    spec: AggregationSpec | Aggregator,
 ) -> AggregationResult:
     """Aggregate the completed samples of ``results`` with ``spec``.
 
     The aggregate is COMPLETED when every sample completed, PARTIAL
     when only some did, and FAILED, without a score, when none did.
+    An ``Aggregator`` in place of ``spec`` is the ``AggregationSpec`` with
+    that aggregator and its name as the method, so
+    ``aggregate(results, Median())`` is ``median(results)``. An ``Aggregator``
+    class in its place is refused with ``use Median()``, as the spec does.
     """
+    if not isinstance(spec, AggregationSpec):
+        # The spec checks the aggregator and its name, and refuses a class.
+        spec = AggregationSpec(method=getattr(spec, "name", None), aggregator=spec)
     if spec.method == "prf":
         return _aggregate_prf(results, spec)
     return _aggregate_numeric(results, spec)
@@ -445,8 +687,10 @@ def _aggregate_numeric(
     coverage = succeeded_count / total_count
 
     status = _status_for(succeeded_count, total_count)
-    candidate_score, denominator = _reduce_successful(completed, spec)
-    score = None if status is EvaluationStatus.FAILED else candidate_score
+    # The same steps for a built-in and a custom aggregator: the counts above,
+    # then its reduce of the completed samples, when there are any.
+    aggregator = spec._numeric_aggregator()
+    score = _aggregator_score(aggregator, completed) if completed else None
 
     return AggregationResult(
         method=spec.method,
@@ -456,47 +700,45 @@ def _aggregate_numeric(
         succeeded_count=succeeded_count,
         failed_count=failed_count,
         skipped_count=skipped_count,
-        denominator=denominator,
+        denominator=aggregator._denominator(completed),
         coverage=coverage,
         spec=spec,
     )
 
 
-def _reduce_successful(
-    completed: Sequence[SampleResult],
+def _aggregation_failure(
+    results: Sequence[SampleResult],
     spec: AggregationSpec,
-) -> tuple[float | None, int | float]:
-    samples = tuple(completed)
-    if not samples:
-        return None, 0.0 if spec.method == "weighted_mean" else 0
+    error: str,
+    error_category: str,
+) -> AggregationResult:
+    """The FAILED aggregate of ``results`` whose aggregation raised ``error``.
 
-    scores = tuple(sample.score for sample in samples)
-    if spec.method == "numeric_mean":
-        return sum(scores) / len(scores), len(scores)
-    if spec.method == "weighted_mean":
-        weighted = tuple(
-            (sample.score, spec.weights[sample.ordinal]) for sample in samples
-        )
-        denominator = sum(weight for _, weight in weighted)
-        numerator = sum(score * weight for score, weight in weighted)
-        if not math.isfinite(denominator) or not math.isfinite(numerator):
-            raise ValueError("weighted aggregation must remain finite")
-        return numerator / denominator, denominator
-    if spec.method == "median":
-        ordered = sorted(scores)
-        midpoint = len(ordered) // 2
-        if len(ordered) % 2:
-            return ordered[midpoint], len(ordered)
-        return (ordered[midpoint - 1] + ordered[midpoint]) / 2, len(ordered)
-
-    # quantile: inclusive type-7 linear interpolation
-    ordered = sorted(scores)
-    position = (len(ordered) - 1) * spec.quantile
-    lower = math.floor(position)
-    upper = math.ceil(position)
-    fraction = position - lower
-    value = ordered[lower] + fraction * (ordered[upper] - ordered[lower])
-    return value, len(ordered)
+    It counts the samples as their aggregation does, so the counts, the
+    coverage and the denominator describe the samples, and has no score.
+    """
+    samples = tuple(results)
+    completed = tuple(
+        sample for sample in samples if sample.status is SampleStatus.COMPLETED
+    )
+    if spec.method == "prf":
+        denominator = len(completed)
+    else:
+        denominator = spec._numeric_aggregator()._denominator(completed)
+    return AggregationResult(
+        method=spec.method,
+        status=EvaluationStatus.FAILED,
+        score=None,
+        total_count=len(samples),
+        succeeded_count=len(completed),
+        failed_count=sum(sample.status is SampleStatus.FAILED for sample in samples),
+        skipped_count=sum(sample.status is SampleStatus.SKIPPED for sample in samples),
+        denominator=denominator,
+        coverage=len(completed) / len(samples),
+        spec=spec,
+        error=error,
+        error_category=error_category,
+    )
 
 
 def _aggregate_prf(
@@ -595,6 +837,38 @@ def _prf_trio(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
     return precision, recall, f1
 
 
+def _aggregator_name(aggregator: Aggregator) -> str:
+    """Return the ``name`` of a custom aggregator, checked against the rules."""
+    name = getattr(aggregator, "name", None)
+    if not isinstance(name, str):
+        raise TypeError(f"{type(aggregator).__name__} must set name to a string")
+    if not _AGGREGATOR_NAME.fullmatch(name):
+        raise ValueError(
+            f"aggregator name {name!r} must have lowercase letters, digits and "
+            "underscores, starting with a letter"
+        )
+    if name in _METHODS and type(aggregator) is not _BUILT_IN_AGGREGATORS.get(name):
+        raise ValueError(f"aggregator name {name!r} is a built-in aggregator")
+    return name
+
+
+def _aggregator_score(
+    aggregator: Aggregator, completed: tuple[SampleResult, ...]
+) -> float:
+    """Return what ``reduce`` gives for the completed samples, checked as a score."""
+    score = aggregator.reduce(completed)
+    try:
+        return _validate_score(score)
+    except TypeError:
+        raise TypeError(
+            f"aggregator {aggregator.name!r} must return a real number, got {score!r}"
+        ) from None
+    except (ValueError, OverflowError):
+        raise ValueError(
+            f"aggregator {aggregator.name!r} must return a finite score, got {score!r}"
+        ) from None
+
+
 def _validate_score(score: object) -> float:
     """Accept any finite real score; each metric owns its own range."""
     if isinstance(score, bool) or not isinstance(score, Real):
@@ -641,6 +915,13 @@ def _validate_threshold(threshold: object) -> float:
     if not 0.0 < normalized <= 1.0:
         raise ValueError("thresholds must be greater than 0.0 and at most 1.0")
     return normalized
+
+
+def _validate_weights(weights: object) -> tuple[float, ...]:
+    """Accept a tuple of weights and return it with each weight as a float."""
+    if not isinstance(weights, tuple):
+        raise TypeError("weights must be a tuple")
+    return tuple(_validate_weight(weight) for weight in weights)
 
 
 def _validate_weight(weight: object) -> float:
@@ -696,14 +977,19 @@ def validate_fail_fast_sequence(results: tuple[SampleResult, ...]) -> None:
 __all__ = [
     "aggregate",
     "validate_fail_fast_sequence",
+    "Aggregator",
     "AggregationMethod",
     "AggregationResult",
     "AggregationSpec",
     "EvaluationStatus",
     "Matches",
+    "Median",
+    "NumericMean",
+    "Quantile",
     "SampleOutput",
     "SampleResult",
     "SampleStatus",
+    "WeightedMean",
     "median",
     "numeric_mean",
     "prf",
