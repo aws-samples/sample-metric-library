@@ -23,6 +23,7 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import json
+import logging
 import math
 import os
 import stat
@@ -37,9 +38,11 @@ from metric_library.core.aggregation import (
     AggregationResult,
     Aggregator,
     EvaluationStatus,
+    Matches,
     Median,
     NumericMean,
     Quantile,
+    SampleResult,
     SampleStatus,
     WeightedMean,
 )
@@ -60,8 +63,11 @@ from metric_library.core.matching import LabelSet, ListItems, WholeValue
 from metric_library.core.registry import (
     MetricError,
     MetricRegistry,
+    _aggregator_label,
     normalize_metric_name,
 )
+
+logger = logging.getLogger(__name__)
 
 # Aggregators selectable through --aggregation-methods. weighted_mean takes
 # its per-record weights from --weight-key.
@@ -443,6 +449,10 @@ def _metric_throttling_advice(
     return _throttling_advice(throttled, result.aggregate.failed_count, workers)
 
 
+# The details of a sample that have an entry field of their own.
+_DETAIL_FIELDS = ("item_scores", "reasoning")
+
+
 def _sample_entries(
     result: MetricEvaluationResult,
     record_ids: list[str],
@@ -455,7 +465,10 @@ def _sample_entries(
     pair scores and the item counts (``None`` with the whole matcher), and
     the sample's details: the ``item_scores`` list and the judge's
     ``reasoning`` (each ``None`` when the metric provides no such detail, and
-    ``reasoning`` also with ``omit_reasoning``).
+    ``reasoning`` also with ``omit_reasoning``), then its other details, as
+    strict JSON (``_json_safe``), under ``details``, ``None`` when there are
+    none. So the entries hold what a custom aggregator reads, and
+    ``sample_results`` can rebuild the samples for it.
     """
     entries = []
     for sample in result.samples:
@@ -466,6 +479,11 @@ def _sample_entries(
                 item_class: asdict(record)
                 for item_class, record in sample.matches.items()
             }
+        other_details = {
+            key: _json_safe(value)
+            for key, value in details.items()
+            if key not in _DETAIL_FIELDS
+        }
         entry = {
             "sample_id": record_ids[sample.ordinal],
             "status": sample.status.value,
@@ -475,9 +493,48 @@ def _sample_entries(
             "matches": matches,
             "item_scores": details.get("item_scores"),
             "reasoning": None if omit_reasoning else details.get("reasoning"),
+            "details": other_details or None,
         }
         entries.append(entry)
     return entries
+
+
+def sample_results(entries: list[dict]) -> tuple[SampleResult, ...]:
+    """The ``SampleResult`` objects of one ``data.samples[name]`` list of an envelope.
+
+    With ``aggregate`` from ``metric_library.core.aggregation``,
+    ``aggregate(sample_results(entries), Fixed())`` reruns an aggregator on
+    the samples that a failed aggregation kept, with no new metric call. Each
+    sample gets the ``details`` of its entry plus its ``item_scores`` and
+    ``reasoning`` when they are not null, as the file holds them: a tuple
+    comes back as a list, and a value that strict JSON cannot hold, such as
+    NaN, as its repr. The ``matches`` of an entry become the sample's
+    ``Matches`` records, which the ``prf`` aggregator reads.
+    """
+    results = []
+    for ordinal, entry in enumerate(entries):
+        details = dict(entry.get("details") or {})
+        for key in _DETAIL_FIELDS:
+            if entry.get(key) is not None:
+                details[key] = entry[key]
+        matches = entry.get("matches")
+        if matches is not None:
+            matches = {
+                item_class: Matches(**record) for item_class, record in matches.items()
+            }
+        results.append(
+            SampleResult(
+                sample_id=entry["sample_id"],
+                ordinal=ordinal,
+                status=SampleStatus(entry["status"]),
+                score=entry["score"],
+                error=entry["error"],
+                details=details or None,
+                matches=matches,
+                error_category=entry.get("error_category"),
+            )
+        )
+    return tuple(results)
 
 
 def _library_version() -> str:
@@ -554,7 +611,10 @@ def _json_safe(value: object, _outer: frozenset[int] = frozenset()) -> object:
     The envelope is written with ``allow_nan=False``, so a parameter that JSON
     cannot hold must not reach it. A list, tuple or dict that contains itself
     is recorded by its repr where it appears again; ``_outer`` holds the IDs
-    of the containers around ``value``.
+    of the containers around ``value``. A function, a method or a class is
+    recorded by its qualified name, and an object that keeps the default repr
+    by the qualified name of its type: their repr holds an address, which
+    changes from run to run.
     """
     if value is None or isinstance(value, (bool, str)):
         return value
@@ -570,6 +630,12 @@ def _json_safe(value: object, _outer: frozenset[int] = frozenset()) -> object:
         if isinstance(value, dict):
             return {str(key): _json_safe(item, outer) for key, item in value.items()}
         return [_json_safe(item, outer) for item in value]
+    if callable(value) and isinstance(getattr(value, "__qualname__", None), str):
+        # A built-in method, such as str.upper, has no module.
+        module = getattr(value, "__module__", None)
+        return f"{module}.{value.__qualname__}" if module else value.__qualname__
+    if type(value).__repr__ is object.__repr__:
+        return f"{type(value).__module__}.{type(value).__qualname__}"
     return repr(value)
 
 
@@ -610,10 +676,12 @@ def _metric_meta(
     aggregator and of the matcher, and ``prompt_sha256`` for an LLM metric.
     A default that is an ``Aggregator`` instance is recorded by its name and
     its own parameters (``_aggregator_parameters``), not by the CLI options.
+    An entry that replaces such a default logs a WARNING: the run succeeds,
+    and only this record would show it.
     """
+    metric_class = MetricRegistry.metrics.get(normalize_metric_name(name))
     default = None
     if method is None:
-        metric_class = MetricRegistry.metrics.get(normalize_metric_name(name))
         default = getattr(metric_class, "default_aggregation_method", None)
         try:
             method = MetricRegistry.list_metrics([name])[0][
@@ -621,6 +689,16 @@ def _metric_meta(
             ]
         except KeyError:
             method = None
+    else:
+        replaced = getattr(metric_class, "default_aggregation_method", None)
+        if isinstance(replaced, Aggregator):
+            logger.warning(
+                "%s: --aggregation-methods %s replaces its default aggregator %s "
+                "for this run",
+                name,
+                method,
+                _aggregator_label(replaced),
+            )
     entry = {"aggregation_method": method, "matcher": matcher}
     if isinstance(default, Aggregator):
         entry.update(_aggregator_parameters(default))

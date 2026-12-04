@@ -136,7 +136,9 @@ Rules for aggregator authors:
   sample completed, so the metric is PARTIAL or FAILED as with a built-in
   aggregator. Each sample has ``score``, and ``details``: the mapping of
   the ``SampleOutput`` that ``compute`` returned, or ``None`` when it
-  returned a bare float.
+  returned a bare float. The tuple leaves out the samples that did not
+  complete, so read per-record data that the aggregator holds, such as
+  one weight per record, at ``sample.ordinal``, as ``WeightedMean`` does.
 - ``name`` has lowercase letters, digits and underscores and starts with a
   letter. Only the built-in classes use the built-in names, so a subclass
   of ``Median`` needs a name of its own. The result reports the name as
@@ -152,17 +154,23 @@ Rules for aggregator authors:
 - A frozen dataclass fits: its fields are the parameters, two instances
   with the same parameters compare equal, and ``meta.metrics`` records the
   fields under ``aggregator_parameters``, except a field declared with
-  ``field(repr=False)``.
+  ``field(repr=False)``. Each field goes to the output file in full, so
+  declare a large or secret field with ``field(repr=False)``.
 - A custom aggregator works with the ``whole`` matcher only; ``labels``
   and ``list`` need ``prf``.
 - On the runner, a metric uses its custom default when its entry in
   ``--aggregation-methods`` is empty or the option is omitted; a built-in
-  name in its entry replaces the default for that run. In the library,
+  name in its entry replaces the default for that run and logs a
+  WARNING; one entry applies to every metric. In the library,
   ``EvaluationConfiguration(aggregation_method=PassRate(0.9))`` applies a
   custom aggregator to any metric, without a subclass.
 - When ``reduce`` raises, or returns something other than a finite real,
   the metric fails with ``aggregation failed with <category>: <message>``
-  and keeps its sample results in ``data.samples``.
+  and keeps its sample results in ``data.samples``, with their details.
+  ``sample_results`` from ``metric_library.run_metrics`` rebuilds them
+  from the output file for ``aggregate`` from
+  ``metric_library.core.aggregation``, so the fixed aggregator reruns
+  with no new metric call.
 
 Examples
 --------

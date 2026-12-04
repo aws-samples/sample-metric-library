@@ -656,10 +656,12 @@ def aggregate(
     when only some did, and FAILED, without a score, when none did.
     An ``Aggregator`` in place of ``spec`` is the ``AggregationSpec`` with
     that aggregator and its name as the method, so
-    ``aggregate(results, Median())`` is ``median(results)``.
+    ``aggregate(results, Median())`` is ``median(results)``. An ``Aggregator``
+    class in its place is refused with ``use Median()``, as the spec does.
     """
-    if isinstance(spec, Aggregator):
-        spec = AggregationSpec(method=_aggregator_name(spec), aggregator=spec)
+    if not isinstance(spec, AggregationSpec):
+        # The spec checks the aggregator and its name, and refuses a class.
+        spec = AggregationSpec(method=getattr(spec, "name", None), aggregator=spec)
     if spec.method == "prf":
         return _aggregate_prf(results, spec)
     return _aggregate_numeric(results, spec)

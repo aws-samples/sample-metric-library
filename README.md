@@ -34,7 +34,7 @@ tests on Ubuntu, and they also pass on macOS; Windows is not tested.
 
 ```python
 import metric_library.metrics  # registers the built-in metrics
-from metric_library import EvaluationConfiguration, LabelSet
+from metric_library import EvaluationConfiguration, EvaluationStatus, LabelSet
 from metric_library.core.registry import MetricError, MetricRegistry
 from metric_library.core.data.text_data import TextData
 
@@ -56,7 +56,8 @@ print(result.score)                       # Macro F1: 0.5
 print(result.aggregate.values["precision"], result.aggregate.values["recall"])  # 0.5 0.5
 
 # Batch compute multiple metrics. Each value is a MetricEvaluationResult,
-# or a MetricError when the metric could not run.
+# or a MetricError when the metric could not run. A result has a score
+# over every sample only when its status is COMPLETED.
 results = MetricRegistry.batch_compute(
     metrics=["accuracy", "textexactmatch"],
     predictions=predictions,
@@ -65,8 +66,13 @@ results = MetricRegistry.batch_compute(
 for name, value in results.items():
     if isinstance(value, MetricError):
         print(name, "failed:", value["error"])
-    else:
+    elif value.status is EvaluationStatus.COMPLETED:
         print(name, value.score)  # accuracy 0.6666666666666666, textexactmatch 0.6666666666666666
+    elif value.status is EvaluationStatus.PARTIAL:
+        print(name, "partial:", value.partial_score)
+    else:
+        # No sample completed, or the aggregation of the samples failed.
+        print(name, "failed:", value.aggregate.error or "no sample completed")
 ```
 
 `compute_metric` returns a `MetricEvaluationResult`. `result.score` is the
@@ -78,7 +84,10 @@ completed samples (see Sample failures under
 `SampleResult` for each input pair, in input order. `batch_compute` returns a
 dictionary. Each value is a `MetricEvaluationResult`, or a `MetricError` when
 `compute_metric` raised for that name. An unknown metric name or misaligned
-inputs cause a `MetricError`. With the `prf` aggregator, `result.score` and
+inputs cause a `MetricError`. A metric whose samples all failed, or whose
+aggregation failed, gives a `MetricEvaluationResult` with the status
+`EvaluationStatus.FAILED` instead, so read `result.status` too. With the
+`prf` aggregator, `result.score` and
 `result.partial_score` are the F1, and `result.aggregate.values` holds
 `threshold`, `precision`, `recall`, `f1` and the per-class table; see
 [Precision, recall and F1](#precision-recall-and-f1). It holds them for a
@@ -569,7 +578,9 @@ print(result.samples[0].details["reasoning"])    # 'The candidate states the sam
 
 The runner writes the same details per sample to `data.samples` in the output
 file (`--stdout full` prints them too) as the `item_scores` and `reasoning`
-keys; with `--omit-reasoning`, `reasoning` is `null`.
+keys; with `--omit-reasoning`, `reasoning` is `null`. The other details, such
+as `part_scores_error` or the details of a custom metric, go under `details`,
+as strict JSON (`null` when there are none).
 
 - **Aggregators.** `EvaluationConfiguration(aggregation_method=...)` selects
   one of five aggregators: `numeric_mean` (the default), `weighted_mean`
@@ -1298,7 +1309,9 @@ With the predictions `the cat sat` and `a dog` against the references `the
 cat sat on the mat` and `a dog`, the samples score `0.667` (4 of 6 words) and
 `1.0` (2 of 2). `WordRecall` reports `0.75`, 6 of 8 words, where
 `--aggregation-methods numeric_mean` gives `0.833`. The envelope records
-`"aggregation_method": "pooled_recall"` in `meta.metrics`.
+`"aggregation_method": "pooled_recall"` in `meta.metrics`, and the counts of
+each sample under `details` in `data.samples`, such as
+`{"found": 4, "words": 6}`.
 
 Rules for aggregator authors:
 
@@ -1307,7 +1320,10 @@ Rules for aggregator authors:
   calls `reduce` only when at least one sample completed, so the result is
   PARTIAL or FAILED as with the built-in aggregators. Each sample has
   `score`, and `details` when `compute` returned a `SampleOutput`; `details`
-  is `None` for a sample whose `compute` returned a bare float.
+  is `None` for a sample whose `compute` returned a bare float. The tuple
+  leaves out the samples that did not complete, so read per-record data that
+  the aggregator holds, such as one weight per record, at `sample.ordinal`,
+  the position of the record in the input, as `WeightedMean` does.
 - `name` has lowercase letters, digits and underscores and starts with a
   letter. The result reports it as its `method`, `--list-metrics` lists it as
   the metric's default aggregator, and `meta.metrics` records it. Only the
@@ -1324,12 +1340,19 @@ Rules for aggregator authors:
   wrongly there. A frozen dataclass fits: its fields are the parameters, two
   instances with the same parameters compare equal, and `meta.metrics`
   records the fields under `aggregator_parameters`, except a field declared
-  with `field(repr=False)`.
+  with `field(repr=False)`. Each field goes to the output file in full, so
+  declare a large or secret field with `field(repr=False)`. An aggregator
+  that is not a dataclass records only its name.
 - The caller can still choose another aggregator: a name in
   `--aggregation-methods` or in `EvaluationConfiguration(aggregation_method=...)`
   overrides the metric's default, and in the library an instance does too,
   for any metric: `EvaluationConfiguration(aggregation_method=PooledRecall())`.
-  The CLI selects only the built-in names. To give another metric a custom
+  One entry in `--aggregation-methods` applies to every metric: with
+  `--metrics TextFuzzyPassRate,TextFuzzyMatch`, `--aggregation-methods median`
+  gives both metrics the median, and `--aggregation-methods ",median"` keeps
+  the pass rate of `TextFuzzyPassRate`. The runner logs a WARNING for each
+  metric whose `Aggregator` default an entry replaces. The CLI selects only the
+  built-in names. To give another metric a custom
   aggregator on the CLI, subclass that metric in the custom metrics file and
   set the instance as the subclass's default, as `TextFuzzyPassRate` does.
 - A custom aggregator works with the `whole` matcher; `labels` and `list`
@@ -1340,7 +1363,11 @@ Rules for aggregator authors:
   rerun on them with no new metric calls:
   `aggregate(result.samples, PooledRecall())`, with `aggregate` from
   `metric_library.core.aggregation`. `aggregate(results, Median())` is
-  `median(results)`.
+  `median(results)`. From the output file of the runner,
+  `sample_results(output["data"]["samples"]["WordRecall"])`, with
+  `sample_results` from `metric_library.run_metrics`, rebuilds the samples
+  with their details for `aggregate`. The error shows only once every
+  sample is scored, so try a new aggregator on a few records first.
 
 ## Validating Custom Metrics
 
@@ -1459,7 +1486,7 @@ With `--aggregation-methods weighted_mean --weight-key weight` on the records
 | `--prompt-path` | no | Separate prompt source (see below). |
 | `--data-root` | no | Folder that every file named inside the data files must lie in: media paths in record values, prompt manifest entries and the entries of a keyless `--ground-truth-path` array. A path outside it, also through a symbolic link, stops the run before any metric with `record <i>: '<path>' is outside --data-root <folder>`. The path options themselves are not checked. Omitted: no folder confines the paths, and the first path outside the folder of the data file that names it logs a warning for that folder. |
 | `--custom-metrics-path` | no | Python file of custom metrics and the custom aggregators they use, loaded as the module `custom_metrics`. It is the only way the runner loads custom metrics: a `custom_metrics.py` in the working directory or on `PYTHONPATH` is not imported. Its code runs with your privileges. A file that fails to load stops the run with `cannot load the custom metrics module '<path>': <message>`. The file can define any number of metrics. Given more than once, only the last file is loaded; for metrics in several files, pass the `__init__.py` of a package (see [Creating Custom Metrics](#creating-custom-metrics)). Omitted: only the built-in metrics are registered. |
-| `--aggregation-methods` | no | Comma-separated aggregators aligned with `--metrics`: `numeric_mean`, `weighted_mean`, `median`, `quantile`, `prf`, or empty for that metric's default, which can be a custom aggregator (see [Custom Aggregators](#custom-aggregators)). One entry applies to every metric. A `prf` entry requires `labels` or `list` in `--matcher`. |
+| `--aggregation-methods` | no | Comma-separated aggregators aligned with `--metrics`: `numeric_mean`, `weighted_mean`, `median`, `quantile`, `prf`, or empty for that metric's default, which can be a custom aggregator (see [Custom Aggregators](#custom-aggregators)). One entry applies to every metric. A name that replaces a default that is an `Aggregator` instance logs a WARNING that names both. A `prf` entry requires `labels` or `list` in `--matcher`. |
 | `--weight-key` | no | Key of the per-record weight in the execution output for every `weighted_mean` entry of `--aggregation-methods`: a finite positive number in each record, one per prediction. Required with a `weighted_mean` entry, rejected without one. |
 | `--quantile` | no | Quantile in [0, 1] for every `quantile` entry of `--aggregation-methods`. Required with a `quantile` entry, rejected without one. |
 | `--matcher` | no | Comma-separated matchers aligned with `--metrics`: `whole` (the full value is one item; the default), `labels` (one item for each label) or `list` (one item for each element of a list), or empty for `whole`. One entry applies to every metric. `labels` and `list` require the `prf` aggregator, and `prf` requires `labels` or `list`. |
@@ -1635,9 +1662,11 @@ result has this shape:
   (`quantile`, `weight_key`, `thresholds`, where `null` is the default 0.5,
   `class_key`, `value_key`; for a default that is an `Aggregator` instance,
   its own parameters instead: `quantile` for `Quantile(0.9)`, `weights` for
-  `WeightedMean`, and the fields of a custom dataclass aggregator, except a
-  `field(repr=False)`, under `aggregator_parameters`, a value that strict
-  JSON cannot hold, such as NaN, as its repr) and, for an LLM metric,
+  `WeightedMean`, and the fields of a custom dataclass aggregator, in full,
+  except a `field(repr=False)`, under `aggregator_parameters`: a value that
+  strict JSON cannot hold, such as NaN, as its repr, a function by its
+  qualified name, and an object with the default repr, which holds an
+  address, by the qualified name of its type) and, for an LLM metric,
   `prompt_sha256`: a
   SHA-256 of the fixed text of its judge requests, which changes when the
   judge role, the rubric, the response schema, the `modality_guidance`, the
@@ -1756,8 +1785,10 @@ entry has `sample_id` (the record identifier from `--sample-id-key`, or the
 1-based record position as a string), `status` (`completed`, `failed` or
 `skipped`), `score` (`null` unless completed), `error` (`null` unless
 failed), `error_category` (the kind of error of a failed sample, such as
-`bedrock:ThrottlingException` or `exception:ValueError`, else `null`) and
-`matches`. `matches` is `null` with the `whole` matcher. With
+`bedrock:ThrottlingException` or `exception:ValueError`, else `null`),
+`matches`, `item_scores`, `reasoning` and `details` (the other details of
+the sample, else `null`; see [Evaluating a metric](#evaluating-a-metric)).
+`matches` is `null` with the `whole` matcher. With
 `labels` or `list`, it maps each class of the record to `scores`, the
 candidate pair scores with one row per predicted item and one score per
 reference item, and to the item counts `n_pred` and `n_ref`; `score` is then
@@ -1926,7 +1957,7 @@ fails; the engine keeps the samples instead (see Aggregation failures under
 
 - `Aggregator` - Base class of the numeric aggregators, built-in and custom: a `name` class attribute and an abstract `reduce(completed) -> float`, which gets the completed samples in input order (see [Custom Aggregators](#custom-aggregators))
 - `NumericMean()`, `WeightedMean(weights)`, `Median()`, `Quantile(quantile)` - The built-in numeric aggregators as `Aggregator` instances, frozen dataclasses that check their parameters as the functions below do. `EvaluationConfiguration(aggregation_method=Quantile(0.9))` and a metric's `default_aggregation_method = Quantile(0.9)` are the same as the name `quantile` with `quantile=0.9`
-- `aggregate(results, spec)` - From `metric_library.core.aggregation`. Aggregates with an `AggregationSpec` or an `Aggregator` instance: `aggregate(results, Median())` is `median(results)`, and `aggregate(result.samples, PooledRecall())` reruns a custom aggregator on a finished evaluation, with no metric calls
+- `aggregate(results, spec)` - From `metric_library.core.aggregation`. Aggregates with an `AggregationSpec` or an `Aggregator` instance: `aggregate(results, Median())` is `median(results)`, and `aggregate(result.samples, PooledRecall())` reruns a custom aggregator on a finished evaluation, with no metric calls, and `aggregate(sample_results(entries), PooledRecall())` on the `data.samples[name]` entries of a runner output file, with `sample_results` from `metric_library.run_metrics`
 - `numeric_mean(results)` - Arithmetic mean of the completed scores (the default)
 - `weighted_mean(results, weights)` - Weighted mean; `weights` are strictly positive and align one-for-one with the samples
 - `median(results)` - Median of the completed scores
@@ -2039,7 +2070,7 @@ Version 0.2.0 replaces the two computation paths of 0.1.0 with one engine. These
 28. **`rubric()` replaces `get_evaluation_prompt()`.** Every LLM metric, built-in or custom, implements `rubric()`. A custom `LLMMetric` subclass that still defines `get_evaluation_prompt()` and not `rubric()` keeps working for now: the class uses it as its `rubric()`, also when it subclasses a built-in metric, and the class definition emits a `FutureWarning` that asks for the rename. The old name will stop working in a later version. A subclass with neither method fails at instantiation with `Can't instantiate abstract class`.
 29. **Converse transport.** `BedrockClient.query` calls the Bedrock Converse API instead of `invoke_model`, so image blocks reach the judge, and the library needs boto3 1.34.116 or later, the first release with that API; `TextData.get_data_for_LLM_message()` returns the Converse text block `{"text": ...}` without the `type` key. `query` takes two new keyword arguments, `system` and `response_schema`; with a schema the judge must answer through a forced tool call and the tool input is returned. Image formats are normalized to the names Bedrock accepts (`jpg` is sent as `jpeg`, extensions are lowercased). Converse reads PNG, JPEG, GIF and WebP only, so a BMP or TIFF image is sent to the judge as PNG, converted to RGB when PNG cannot store its mode (CMYK, 16-bit); the error metrics still read the file's own pixels. Before its first judge call, an LLM metric checks each image of the roles it reads against the Converse limits and fails on a multi-page TIFF, an image with more than 8000 pixels on a side, or an image of more than 3,932,160 bytes (3.75 MB; for BMP and TIFF, the bytes of the PNG), with the role and index of the image, for example `prediction 1: cannot send a 2-page TIFF image to the LLM judge; split it into one image per page`. A `.tif` value loads as an image, like `.tiff`; before, it was text.
 30. **Judge request layout.** Every LLM metric composes its request through `PromptHandler`: a judge role as the system prompt, the rubric opening the user message, the data in `<task>`, `<context>`, `<candidate_response>` and `<ground_truth_response>` delimiters, and the score returned through the forced `response_schema()` tool call instead of free-form JSON. The shared JSON output instructions, the `Prompt / Question :`, `Context :`, `Candidate Response :` and `Ground Truth Response :` labels and the text reply are gone. Two rubrics change, and the others are unchanged. `LLMFollowingInstructions` scores an input without explicit instructions `1.0` and says so in its reasoning; before, its rubric asked for NaN, and the first such sample failed the metric. `LLMSemanticEvaluationIDP` defines its score: `1.0` for a match in meaning, `0.0` for none, and a value in between only for a partial match, such as a list. Because the request changes, an LLM metric can score the same data differently than before, so do not compare LLM scores across this change. The judge model must support forced tool use (Anthropic Claude 3 and later, Amazon Nova); the default model does.
-31. **Sample details.** Every `data.samples` entry gains `item_scores` (the scores of the aligned item pairs or of the candidate parts, else `null`) and `reasoning` (the judge's reasoning for LLM metrics with the `whole` matcher, else `null`), and an LLM metric's `compute` returns a `SampleOutput` whose details carry `reasoning`, plus `item_scores` for a candidate in several parts. When the judge's `part_scores` are missing, of the wrong count or invalid, the sample keeps the judge's overall score, its details carry `part_scores_error` instead of `item_scores` (so `item_scores` is `null` in `data.samples`), and a warning is logged.
+31. **Sample details.** Every `data.samples` entry gains `item_scores` (the scores of the aligned item pairs or of the candidate parts, else `null`), `reasoning` (the judge's reasoning for LLM metrics with the `whole` matcher, else `null`) and `details` (the other details of the sample, such as `part_scores_error` or the details of a custom metric, else `null`), and an LLM metric's `compute` returns a `SampleOutput` whose details carry `reasoning`, plus `item_scores` for a candidate in several parts. When the judge's `part_scores` are missing, of the wrong count or invalid, the sample keeps the judge's overall score, its details carry `part_scores_error` instead of `item_scores` (so `item_scores` is `null` in `data.samples`, and `details` holds `part_scores_error`), and a warning is logged.
 32. **Several items per role.** A JSON array in a record field is several items in that role, one per element, each loaded by the rule of item 19. `EvaluationSample` stores every role as a tuple (`predictions`, `references`, `prompts`, `contexts`); `sample.prediction`, `sample.reference` and `sample.prompt` still read the one item and raise when there are several. Multiplicity is for the whole path, and the matcher replaces it on the item path: with the `whole` matcher, a metric accepts one item per role unless it declares `prediction_multiplicity` / `reference_multiplicity`, and with `labels` or `list` the matcher reads the items and the metric gets one item per role. A metric whose items pair by position (`ALIGNED`, the error metrics) or are alternatives (`ANY_ACCEPTABLE`) keeps a reading that the matchers cannot replace, so with `labels` or `list` it stops before the first sample with `<Metric> accepts only the whole matcher: ...`. `Accuracy`, the match metrics and the `labels` and `list` matchers read several items as one set or list, `MeanAbsoluteError`, `MeanSquaredError` and `RootMeanSquaredError` pair them by position and report each pair under `item_scores`, and every LLM metric renders every item, introducing a candidate or a ground truth in several parts as one whole by default (a ground truth of alternative answers needs a custom metric; see [LLM-as-Judge Metrics](#llm-as-judge-metrics-26)). Before, an array value was one list-valued text item for every metric; an empty array, or one that holds arrays or objects, still is. The judge request changes for the arrays that now split, so do not compare their LLM scores across this change: a task or context array with every matcher, and a candidate or ground truth array with the `whole` matcher. Such an array reaches the judge as one delimiter per element, numbered when there are several (`<candidate_response part="1" of="2">`), instead of one Python list text such as `['NYC', 'New York City']`. With `whole`, a candidate or ground truth in several parts also gets a sentence that tells the judge how to read the parts, and a candidate in several parts adds `part_scores` to the response schema. With `labels` or `list`, the matcher splits a candidate or ground truth array of text values into the same items as before, so those items reach the judge as before. `list` now reads a value that is not a list as a one-element list; before, it failed the sample with `prediction must be a list, got str`. With `labels` or `list`, an image prediction or reference stops the metric before the first sample, because the matchers read text and would pass the image on as the text of its bytes; before, an array of image paths reached the matchers as its file names, and one image as the text of its bytes (`labels`) or as the error `prediction must be a list, got bytes` (`list`).
 33. **Image formats.** An image opens only as JPEG, PNG, BMP, TIFF, WebP or GIF, the formats of the accepted image extensions. A file in another format that Pillow reads, such as PSD, EPS, JPEG 2000 or PPM, under one of these extensions stops the run with `cannot identify image file '<path>'`. Before, Pillow chose any of its decoders from the file content.
 34. **Omitting the reasoning.** `--omit-reasoning` writes `null` in place of the judge's reasoning in every `data.samples` entry, so a tool or agent that reads the file does not receive the judge's text. The scores do not change.
@@ -2057,7 +2088,7 @@ Version 0.2.0 replaces the two computation paths of 0.1.0 with one engine. These
 46. **Concurrent scoring.** The engine scores up to 4 samples of a metric at the same time (`max_workers` of `EvaluationConfiguration`, `--max-workers` on the runner, from 1 to 32) when the metric's class sets `thread_safe = True`, as every LLM metric and the two semantic match metrics do; the other built-in metrics are scored one sample at a time, as before. The order of the results does not change, but with `on_sample_error="stop"` (item 47), samples after a failed one may already have made judge calls whose results are SKIPPED, and the log lines of different samples interleave. A custom `Metric` subclass keeps scoring one sample at a time until it sets `thread_safe = True`. A custom `LLMMetric` subclass is scored concurrently, except one that defines `compute` or `compute_matrix` without setting `thread_safe` in the same class: it is scored one sample at a time, and its class definition emits a `UserWarning`. A test whose mocked client answers in call order needs `max_workers=1`. The Bedrock client keeps up to 32 connections open, where botocore keeps 10. Before, the engine scored one sample at a time.
 47. **Failed samples.** A sample that still fails after its retries no longer stops its metric (`on_sample_error="continue"` of `EvaluationConfiguration`, the default; `--on-sample-error` on the runner). The other samples are still scored, and the metric gets the score of its completed samples, however few; it fails only when none completed. `EvaluationStatus` gains `PARTIAL` (`"partial"`) for a metric with a score from only some of its samples; `COMPLETED` still means that every sample completed, as in 0.1.0. A PARTIAL metric's score is in the new `MetricEvaluationResult.partial_score` and the envelope's new `data.partial_results`, in the shape of a `data.results` value. `result.score` and `data.results` keep only scores over every sample, as in 0.1.0: for a PARTIAL metric, `result.score` is `None` and the `data.results` entry is an error, the same text as its `errors` entry. The metric stops early, and the samples it has not scored are SKIPPED, only on an error that every later sample would hit too, such as expired credentials, a denied model or a wrong model ID (see Sample failures under [Evaluating a metric](#evaluating-a-metric)). In continue mode, the samples that failed with an error that the engine retries, such as a throttled call, are scored again at the end of the metric, one at a time and each with its full retries, until one fails again. A run in which a metric leaves out failed samples exits with `2`, and `errors` gains an entry for that metric, such as `LLMCorrectness: 12 of 1000 samples failed (coverage 0.988); bedrock:ModelTimeoutException 12; sample 17: <message>`. A failed metric reports `no sample completed: <counts>; <categories>; sample <id>: <message>` instead of `sample <id>: <message>`. When Bedrock throttled failed samples of a metric scored several samples at a time, both messages add advice to lower `--max-workers` or raise the model's quota (see Concurrency under [LLM Metrics](#llm-metrics)). The envelope also gains `data.status`, the `completed`, `partial` or `failed` status of each metric, and `data.coverage`, with the `succeeded`, `failed` and `skipped` counts and the `coverage` of each metric, and `SampleResult` and each `data.samples` entry gain `error_category`. Each failed sample logs its record, by its position from 1, its metric and its error category at WARNING; after 10 such lines and retried attempts, a metric logs the later ones at DEBUG. A metric with failed samples then logs one line with its completed samples, its failed ones by error category and its skipped ones, such as `LLMCorrectness: 6 of 20 samples completed, 2 failed (bedrock:ValidationException 1, bedrock:AccessDeniedException 1), 12 skipped; the score comes from the completed samples`, or `...; the metric failed` when none completed. The aggregators `numeric_mean`, `weighted_mean`, `median`, `quantile` and `prf` score the completed samples, are PARTIAL when some samples did not complete, and fail only when none completed, where a failed sample failed them before. `MetricEvaluationResult` and the aggregators no longer check the fail-fast order of the samples; `validate_fail_fast_sequence` is still exported. `on_sample_error="stop"`, and `--on-sample-error stop`, stop the metric at its first failed sample, as 0.1.0 did, but keep the score of the samples before it as its partial score, with the status PARTIAL; the metric fails only when its first sample fails. Before, the first failed sample stopped its metric and failed it, so one sample could fail a run of thousands.
 48. **Custom aggregators.** A metric's `default_aggregation_method` and `EvaluationConfiguration(aggregation_method=...)` take an `Aggregator` instance as well as a built-in name: a built-in one, `NumericMean()`, `WeightedMean(weights)`, `Median()` or `Quantile(quantile)`, or a custom subclass of `Aggregator` with a `name` and a `reduce` of the completed samples, defined in the custom metrics file (see [Custom Aggregators](#custom-aggregators)). The four numeric built-in aggregators are these classes, and their scores do not change. The engine resolves the aggregator in the same order as before, and fails before the first sample for a class in place of an instance, an instance with `weights`, `quantile` or `thresholds`, a wrong name, or a custom aggregator with the `labels` or `list` matcher. `AggregationResult.method` and `meta.metrics` give the name of a custom aggregator, `--list-metrics` lists it as the metric's default, and `meta.metrics` records the parameters of an instance default. The CLI still selects only the built-in names. `metric_library` exports `Aggregator`, `NumericMean`, `WeightedMean`, `Median` and `Quantile`, so a reader that checks its exact export list must accept them. Before, the default and the configuration took only one of the five names.
-49. **Failed aggregation.** When the aggregation of the scored samples fails, such as a custom `reduce` that raises or `prf` over a dataset with no items, `compute_metric` and `batch_compute` return the `MetricEvaluationResult` with its samples and a FAILED aggregate whose new `error` and `error_category` say why, and a WARNING log line names the error category (see Aggregation failures under [Evaluating a metric](#evaluating-a-metric)). Before, `compute_metric` raised the error, `batch_compute` gave a `MetricError`, and the sample results were lost after their metric calls were made. The runner reports `{"error": "aggregation failed with <category>: <message>"}` for the metric and keeps its `data.samples` and `data.coverage` entries, where before it had neither and reported the bare message. The aggregator functions, such as `prf(results)`, still raise.
+49. **Failed aggregation.** When the aggregation of the scored samples fails, such as a custom `reduce` that raises or `prf` over a dataset with no items, `compute_metric` and `batch_compute` return the `MetricEvaluationResult` with its samples and a FAILED aggregate whose new `error` and `error_category` say why, and a WARNING log line names the error category (see Aggregation failures under [Evaluating a metric](#evaluating-a-metric)). Before, `compute_metric` raised the error, `batch_compute` gave a `MetricError`, and the sample results were lost after their metric calls were made. A caller that finds a failed metric with `except` or with `isinstance(value, MetricError)` must now read `result.status` too, as it must for a metric with no completed sample. The runner reports `{"error": "aggregation failed with <category>: <message>"}` for the metric and keeps its `data.samples` and `data.coverage` entries, where before it had neither and reported the bare message. `sample_results` from `metric_library.run_metrics` rebuilds the samples of such an entry, with their `details`, so a fixed aggregator reruns on them through `aggregate` with no new metric call. The aggregator functions, such as `prf(results)`, still raise.
 
 ## Security
 
@@ -2257,7 +2288,8 @@ no reasoning.
 ### Untrusted text in the result envelope
 
 The envelope carries text that the dataset or the evaluated content can shape:
-the judge's `reasoning` in each `data.samples` entry; the error messages
+the judge's `reasoning` and the `details` of a custom metric in each
+`data.samples` entry; the error messages
 (`error` in `data.samples`, the `{"error": ...}` entries of `data.results` and
 the `errors` list); the record identifiers in `sample_id`; and, with the
 `labels` or `list` matcher, the class names that key `matches` in

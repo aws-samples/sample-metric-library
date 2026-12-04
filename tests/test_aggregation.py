@@ -1356,6 +1356,12 @@ class TestCustomAggregator:
         with pytest.raises(error, match=message):
             AggregationSpec(**kwargs)
 
+    def test_aggregate_refuses_a_class_as_the_spec_does(self):
+        with pytest.raises(
+            TypeError, match=r"not the class MeanOfSquares; use MeanOfSquares\(\)"
+        ):
+            aggregate((_completed(0, 0.5),), MeanOfSquares)
+
     @pytest.mark.parametrize(
         ("name", "error", "message"),
         [
