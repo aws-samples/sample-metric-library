@@ -339,9 +339,7 @@ def _envelope_value(
             f"aggregation failed with {aggregate.error_category}: {aggregate.error}"
         )
     if result.status is EvaluationStatus.COMPLETED:
-        if result.aggregate.values is not None:
-            return result.aggregate.values
-        return result.score
+        return result.values if result.values is not None else result.score
     # Only a failed sample stops the scoring, so a result that left samples
     # out has one.
     failed_sample = next(
@@ -368,8 +366,8 @@ def _partial_value(result: MetricEvaluationResult) -> float | dict:
     It has the shape of a ``data.results`` value: the aggregate ``values``
     object of a ``prf`` aggregate, else the score of the completed samples.
     """
-    if result.aggregate.values is not None:
-        return result.aggregate.values
+    if result.partial_values is not None:
+        return result.partial_values
     return result.partial_score
 
 

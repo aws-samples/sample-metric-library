@@ -3176,7 +3176,7 @@ class TestContinueOnSampleError:
         ]
 
     @pytest.mark.parametrize(
-        ("error", "transient"),
+        ("error", "scored_again"),
         [
             pytest.param(
                 lambda: _client_error("ValidationException"), False, id="validation"
@@ -3225,20 +3225,20 @@ class TestContinueOnSampleError:
             pytest.param(
                 lambda: _client_error("ThrottlingException"), True, id="throttled"
             ),
+            # Retried in the first pass, but not scored again at the end.
             pytest.param(
                 lambda: ReadTimeoutError(endpoint_url=_TEST_ENDPOINT),
-                True,
+                False,
                 id="read-timeout",
             ),
         ],
     )
     def test_an_error_of_one_sample_does_not_stop_the_metric(
-        self, monkeypatch, error, transient
+        self, monkeypatch, error, scored_again
     ):
         outcomes = [0.5] * 3 + [error()] + [0.5] * 16
-        # The second pass scores a sample that failed with a transient error
-        # once more; it fails again.
-        again = [error()] if transient else []
+        # The second pass scores a throttled sample once more; it fails again.
+        again = [error()] if scored_again else []
 
         result, scored = self._run(monkeypatch, outcomes, again)
 
@@ -3600,6 +3600,43 @@ class TestScoreAgain:
             *[SampleStatus.COMPLETED] * 3,
         ]
 
+    @pytest.mark.parametrize(
+        "timeout",
+        [
+            pytest.param(
+                lambda: ReadTimeoutError(endpoint_url=_TEST_ENDPOINT),
+                id="transport-ReadTimeoutError",
+            ),
+            pytest.param(
+                lambda: _client_error("ModelTimeoutException"),
+                id="bedrock-ModelTimeoutException",
+            ),
+        ],
+    )
+    def test_a_sample_that_timed_out_is_not_scored_again(
+        self, monkeypatch, timeout, caplog
+    ):
+        # Record 1 timed out and record 3 was throttled. The pass scores
+        # record 3 only: one sample at a time does not shorten a reply, and a
+        # timed-out sample that failed again would end the pass before the
+        # throttled samples behind it.
+        caplog.set_level(logging.WARNING, logger="metric_library.core.evaluation")
+        outcomes = [timeout(), 0.5, self.THROTTLED, 0.5]
+
+        result, scored = self._run(monkeypatch, outcomes, again=[0.5])
+
+        assert scored == 5
+        assert [sample.status for sample in result.samples] == [
+            SampleStatus.FAILED,
+            *[SampleStatus.COMPLETED] * 3,
+        ]
+        assert result.partial_score == 0.5
+        assert self._messages(caplog)[2:4] == [
+            "SequenceMetric: scoring again, one at a time, 1 sample that failed "
+            "with a transient error",
+            "SequenceMetric: 1 of 1 samples completed when scored again",
+        ]
+
     def test_stop_mode_scores_no_sample_again(self, monkeypatch):
         outcomes = [0.5, self.THROTTLED, 0.5, 0.5]
 
@@ -3792,6 +3829,41 @@ class TestScoreAndPartialScore:
         assert result.score == score
         assert result.partial_score == partial_score
         assert result.aggregate.score == aggregate_score
+        # A numeric aggregator has no values with any status.
+        assert result.values is None and result.partial_values is None
+
+    @pytest.mark.parametrize(
+        ("outcomes", "status"),
+        [
+            pytest.param([1.0, 1.0], EvaluationStatus.COMPLETED, id="completed"),
+            pytest.param([1.0, TERMINAL], EvaluationStatus.PARTIAL, id="partial"),
+        ],
+    )
+    def test_prf_values_follow_the_rule_of_the_scores(
+        self, monkeypatch, outcomes, status
+    ):
+        _register(monkeypatch, SequenceMetric)
+        client_factory, _ = _sequence_client(outcomes)
+
+        result = MetricRegistry.compute_metric(
+            "SequenceMetric",
+            _texts(["a", "b"]),
+            _texts(["a", "b"]),
+            configuration=EvaluationConfiguration(
+                aggregation_method="prf", matcher=LabelSet()
+            ),
+            client_factory=client_factory,
+        )
+
+        assert result.status is status
+        completed = status is EvaluationStatus.COMPLETED
+        # values is set only for a COMPLETED result and partial_values only
+        # for a PARTIAL one, as score and partial_score are; the set one is
+        # the aggregate's values object, so a reader never takes the
+        # precision and recall of some samples for those of every sample.
+        assert result.values == (result.aggregate.values if completed else None)
+        assert result.partial_values == (None if completed else result.aggregate.values)
+        assert result.aggregate.values["precision"] == 1.0
 
     def test_a_partial_prf_result_gives_its_f1_like_a_completed_one(self, monkeypatch):
         _register(monkeypatch, SequenceMetric)

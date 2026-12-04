@@ -321,9 +321,10 @@ class MetricEvaluationResult:
     ``score`` is set only when the status is COMPLETED, so a score that leaves
     out samples never reads as a complete one; ``partial_score`` is set only
     when the status is PARTIAL. Each is a float, the F1 at the first threshold
-    for a ``prf`` aggregate. ``aggregate.score`` holds the score of the
-    completed samples with either status, and ``aggregate.values`` the
-    precision, recall and F1 of a ``prf`` aggregate.
+    for a ``prf`` aggregate. ``values`` and ``partial_values`` follow the same
+    rule for the precision, recall and F1 of a ``prf`` aggregate, and are
+    None for any other aggregator. ``aggregate.score`` and
+    ``aggregate.values`` hold them with either status.
     """
 
     metric_name: str
@@ -346,6 +347,20 @@ class MetricEvaluationResult:
         """The score of the completed samples, set only when the status is PARTIAL."""
         if self.aggregate.status is EvaluationStatus.PARTIAL:
             return self.aggregate.score
+        return None
+
+    @property
+    def values(self) -> dict | None:
+        """The ``prf`` values over every sample, set only when the status is COMPLETED."""
+        if self.aggregate.status is EvaluationStatus.COMPLETED:
+            return self.aggregate.values
+        return None
+
+    @property
+    def partial_values(self) -> dict | None:
+        """The ``prf`` values of the completed samples, set only when the status is PARTIAL."""
+        if self.aggregate.status is EvaluationStatus.PARTIAL:
+            return self.aggregate.values
         return None
 
     def __post_init__(self) -> None:
@@ -734,15 +749,22 @@ def _score_again(
     and ``outcomes`` gets its new result or error. The pass ends at the first
     sample that fails again, so a quota that is still exhausted costs one
     more sample, and it does not run after a stop. Continue mode only.
+
+    A sample whose call timed out on each attempt stays out of the pass: one
+    sample at a time does not shorten a reply, so it would time out again, at
+    up to the read timeout per attempt, and end the pass before the throttled
+    samples behind it.
     """
     if failures.stopped:
         return
-    again = [
-        sample
-        for sample in samples
-        if isinstance(outcomes.get(sample.ordinal), Exception)
-        and _classify_failure(outcomes[sample.ordinal])[0]
-    ]
+    again = []
+    for sample in samples:
+        outcome = outcomes.get(sample.ordinal)
+        if not isinstance(outcome, Exception):
+            continue
+        transient, category = _classify_failure(outcome)
+        if transient and category not in _TIMEOUT_CATEGORIES:
+            again.append(sample)
     if not again:
         return
     logger.warning(
@@ -1220,6 +1242,12 @@ _TRANSIENT_TRANSPORT_EXCEPTIONS = (
     ConnectTimeoutError,
     ReadTimeoutError,
     ConnectionClosedError,
+)
+# The transient categories of a call whose reply took too long: the model's
+# own timeout, and the client's read timeout. The engine retries them, but
+# ``_score_again`` leaves a sample that failed with one out of its pass.
+_TIMEOUT_CATEGORIES = frozenset(
+    {"bedrock:ModelTimeoutException", "transport:ReadTimeoutError"}
 )
 
 
