@@ -7,8 +7,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "metric-library"
-version = "0.2.0"
-description = "Evaluation metrics library with 33+ metrics across multiple modalities including text, numeric, image, audio, and video data."
+version = "0.3.0"
+description = "Evaluation metrics library with 40+ metrics across multiple modalities including text, numeric, image, audio, and video data."
 requires-python = ">=3.12"
 
 dependencies = [
